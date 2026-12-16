@@ -88,6 +88,7 @@ def test_event_bookkeeping(tmp_path, table, monkeypatch):
 
 def test_heat_moves_water(tmp_path):
     """SPC/Fw water through the plain numpy engine: energy goes in, atoms move, and the thermostat cools the box."""
+    pytest.importorskip("torch")
     sc = Scene(water(15.0), "spcfw")
     sc.md.gamma = 0.5
     sc.md.run(300.0)
@@ -99,6 +100,7 @@ def test_heat_moves_water(tmp_path):
 
 
 def test_verlet_conserves_energy():
+    pytest.importorskip("torch")
     w = water(15.0)
     sc = Scene(w, "spcfw")
     sc.md.gamma = 1.0

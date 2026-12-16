@@ -61,11 +61,11 @@ def frame(k):
             count[x] = count.get(x, 0) + 1
     atom = nm[ids]
     prot = np.zeros(len(Z), bool)
-    main = -1
+    chain = np.zeros(0, int)
     if npr:
-        main = np.bincount(ids[:npr]).argmax()
-        # parts of the protein that broke off and still hold carbon, and the rest of the original atoms
-        prot = ids == main
+        # a cut chain is still protein: every piece with 20 or more heavy atoms. Smaller pieces with carbon broke off.
+        chain = np.flatnonzero(np.bincount(ids[:npr][Z[:npr] > 1], minlength=len(nm)) >= 20)
+        prot = np.isin(ids, chain)
         frag = np.isin(ids, np.unique(ids[:npr][Z[:npr] == 6])) & ~prot
     else:
         frag = np.zeros(len(Z), bool)
@@ -109,7 +109,7 @@ def frame(k):
     img = [IM.image(IM.exit_wave(w, Z, q)).astype(np.float32)]
     if SOLVENT:
         img.append(IM.image(IM.exit_wave(w, Z, q, solvent=SOLVENT, solute=solute)).astype(np.float32))
-    info = dict(count=count, frag=int(len(np.unique(ids[frag[:len(Z)]]))), lost=int(npr - (ids[:npr] == main).sum()) if npr else 0)
+    info = dict(count=count, frag=int(len(np.unique(ids[frag[:len(Z)]]))), pieces=len(chain), lost=int(npr - np.isin(ids[:npr], chain).sum()))
     if npr:
         h = np.flatnonzero(Z[:npr] > 1)
         a, b = FR[0][h].astype(float), p[h]
@@ -331,7 +331,8 @@ def main():
                     it.append((x, 52, t, 26, tuple(int(230 * q) for q in cc), "rs", True))
                     x -= 24 + 14.5 * len(t)
             if npr:
-                it.append((W - GAP, 84, f"protein: {info['lost']} atoms lost, heavy atoms moved {info['rms']:.1f} Å rms", 22, GREY, "rs", False))
+                cut = f"chain in {info['pieces']} pieces, " if info["pieces"] > 1 else ""
+                it.append((W - GAP, 84, f"protein: {cut}{info['lost']} atoms lost, heavy atoms moved {info['rms']:.1f} Å rms", 22, GREY, "rs", False))
             bar = int(10 * P / box[0])
             for j, (x, y) in enumerate(at):
                 cv[y + P - (52 if j == 0 else 26):y + P - 12, x + P - 24 - bar:x + P - 10] = 255
