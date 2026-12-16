@@ -190,6 +190,7 @@ class BeamDamage:
             else:
                 v[at[0]] += mode * np.sqrt(2 * E * ACC / self.sc.mass[at[0], 0])
         self.ch.kicks = []
+        self.ch.repair()
         self.md.set_labels(self.ch.label_list())
         self.md.set_state(p, v)
 
@@ -269,7 +270,7 @@ class BeamDamage:
                 self.ch.kicks, self.late, self.pending = [], late, list(seen)
                 del self.rec.frames[frames:], self.rec.rows[frames:]
                 self.md.gamma, self.md.T = gamma, T
-                if lim:
+                if lim and isinstance(err, FloatingPointError):
                     self.md.lim = (lim[0] / 2, lim[1] / 4, lim[2] / 2)
                     self.md.s.p_loop = {}
                 self.md.set_bath()

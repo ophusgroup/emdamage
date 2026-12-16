@@ -72,14 +72,16 @@ class Run:
         of the run.
         """
         f = self.file
-        kind = np.where(np.asarray(f["loss_kind"]) == "ice", "ice", "protein")
-        done = sorted({i for x in self.rows for i in x["done"]})
+        kind = np.asarray(f["loss_kind"])
+        real = kind != "knock-on"  # an elastic collision is not an energy loss of this count
+        kind = np.where(kind == "ice", "ice", "protein")
+        done = np.array(sorted({i for x in self.rows for i in x["done"]}), int)
         if self.one_site or len(done) == len(kind):
-            return dict(Counter(kind[done].tolist()))
+            return dict(Counter(kind[done][real[done]].tolist()))
         total = float(f["dose_total"]) if "dose_total" in f.files else float(f["loss_dose"].max())
         return {
             k: round(float(v * self.dose[-1] / total), 1)
-            for k, v in Counter(kind.tolist()).items()
+            for k, v in Counter(kind[real].tolist()).items()
         }
 
     def moved(self) -> NDArray:

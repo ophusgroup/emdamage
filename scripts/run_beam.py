@@ -9,6 +9,8 @@ the same steps without energy.
 
 import argparse
 
+import numpy as np
+
 from emdamage.events import losses
 from emdamage.scene import Scene
 from emdamage.simulate import BeamDamage
@@ -19,6 +21,7 @@ ap.add_argument("--box", default="ubq_66", help="name in boxes/, or a path")
 ap.add_argument("--model", choices=["events", "heat", "control"], default="events")
 ap.add_argument("--dose", type=float, default=20.0, help="e/A^2")
 ap.add_argument("--E", type=float, default=30.0, help="eV per loss in the heat model")
+ap.add_argument("--no_knock_on", action="store_true", help="leave out elastic collisions")
 ap.add_argument("--natoms", type=int, default=24)
 ap.add_argument("--potential", default="so3lr-tauri-m")
 ap.add_argument("--T", type=float, default=90.0)
@@ -59,7 +62,7 @@ scene = Scene(a.box, a.potential, T=a.T, seed=a.seed)
 scene.md.lim = (a.dt_max, 0.02, a.dx_max)
 sim = BeamDamage(
     scene,
-    losses(a.model, a.E),
+    losses(a.model, a.E, not a.no_knock_on),
     a.dose,
     data_root() / "runs" / f"{a.out}.npz",
     seed=a.seed,
@@ -76,7 +79,7 @@ sim = BeamDamage(
     resume=a.resume,
 )
 print(
-    f"{len(sim.sc.Z)} atoms, {len(sim.loss['loss_E'])} losses to {a.dose} e/A^2 ({(sim.loss['loss_kind'] != 'ice').sum()} in protein), {sim.n_site} sites, "
+    f"{len(sim.sc.Z)} atoms, {len(sim.loss['loss_E'])} losses to {a.dose} e/A^2 ({np.isin(sim.loss['loss_kind'], ['protein', 'CK', 'NK']).sum()} in protein, {(sim.loss['loss_kind'] == 'knock-on').sum()} knock-on), {sim.n_site} sites, "
     f"{sim.n_unit} units of work",
     flush=True,
 )

@@ -8,7 +8,7 @@ import pytest
 from emdamage import potentials
 from emdamage.analysis import Run
 from emdamage.chemistry import HANDLERS, Chemistry, handler
-from emdamage.events import CoreK, HeatOnly, LossType, Queue, Track, Valence, losses
+from emdamage.events import CoreK, HeatOnly, KnockOn, LossType, Queue, Track, Valence, losses
 from emdamage.icebox import protons_on_network, water_block
 from emdamage.potentials.base import Verlet
 from emdamage.scene import Scene
@@ -164,7 +164,9 @@ def test_new_event_type(tmp_path):
 
 
 def test_models():
-    assert [t.name for t in losses("events")] == ["valence", "CK", "NK"]
+    names = [t.name for t in losses("events")]
+    assert names[:3] == ["valence", "CK", "NK"] and names[3] == "knock-on H"
+    assert len(losses("events", knock_on=False)) == 3
     assert losses("control")[0].track(None, np.zeros(3), 20.0, None).sites[0][1] == "none"
 
 
@@ -255,3 +257,67 @@ def test_resume(tmp_path, monkeypatch):
     a, b = Run("whole"), Run("parts")
     assert np.array_equal(a.dose, b.dose) and np.allclose(a.pos, b.pos)
     assert sorted(i for x in b.rows for i in x["done"]) == list(range(len(b.file["loss_E"])))
+
+
+def test_knock_on_cross_section():
+    k, rng = KnockOn(8), np.random.default_rng(0)
+    assert abs(k.E_max - 53.2) < 0.1
+    T = k.sample(200000, rng)
+    assert T.min() >= 1 and T.max() <= k.E_max
+    for E in (5, 20):  # the samples follow the integrated cross section
+        want = k.cross_section(E) / k.cross_section()
+        assert abs((T > E).mean() - want) < 5 * np.sqrt(want / len(T))
+    # carbon above 20 eV, integrated numerically from the same formula
+    k = KnockOn(6)
+    t = np.linspace(20 / k.E_max, 1, 200001)
+    a = np.pi * 6 / 137.036 * np.sqrt(k.b2)
+    f = (1 - k.b2 * t + a * (np.sqrt(t) - t)) / t**2
+    pre = np.pi * (6 * 2.8179403e-5) ** 2 * (1 - k.b2) / k.b2**2
+    assert abs(k.cross_section(20) / (pre * np.trapezoid(f, t)) - 1) < 1e-4
+
+
+@pytest.mark.parametrize("E, labels", [(3.0, []), (25.0, ["H", "OH"])])
+def test_knock_on_hydrogen(E, labels):
+    sc = Scene(water(), "still")
+    for seed in range(20):
+        ch = Chemistry(sc, np.random.default_rng(seed))
+        p = sc.pos()
+        ch.scan(p)
+        ch.site(p, p[31].copy(), "knock-on H", E)
+        assert sorted(n for n, _ in ch.labels.values()) == labels
+        ((at, left, u),) = ch.kicks
+        assert at == [31] and abs(np.linalg.norm(u) - 1) < 1e-9
+        assert abs(left - (E if not labels else E - 5.2 * (1 + 1.008 / 15.999))) < 1e-9
+        r = np.linalg.norm(sc.mic(p[31] - p[30]))
+        assert abs(r - 1.7) < 1e-6 if labels else r < 1.1
+
+
+def test_knock_on_oxygen_recoils_by_its_angle():
+    sc = Scene(water(), "still")
+    ch = Chemistry(sc, np.random.default_rng(0))
+    p = sc.pos()
+    ch.scan(p)
+    ch.site(p, p[30].copy(), "knock-on O", 13.3)
+    ((at, left, u),) = ch.kicks
+    assert at == [30] and left == 13.3 and not ch.labels
+    assert abs(u[2] ** 2 - 13.3 / KnockOn(8).E_max) < 1e-9
+
+
+def test_knock_on_in_a_run(tmp_path):
+    sc = Scene(water(), "still")
+    sim = BeamDamage(
+        sc, [KnockOn(1), KnockOn(8)], dose=2e5, out=tmp_path / "k.npz", hot=200.0, cool=50.0
+    )
+    n = len(sim.loss["loss_E"])
+    want = 2e5 * sum(KnockOn(z).cross_section() * (sc.Z == z).sum() for z in (1, 8))
+    assert set(sim.loss["loss_kind"]) == {"knock-on"} and abs(n - want) < 5 * np.sqrt(want)
+    sim.run(max_rounds=3)
+    assert any(s.startswith("knock-on") for s, _ in sim.ch.log)
+
+
+def test_repair_drops_wrong_labels():
+    ch = Chemistry(Scene(water(), "still"), np.random.default_rng(0))
+    good = ch.put("OH", [0, 1])
+    ch.put("H3O+", [3, 4, 5])  # one H is missing
+    ch.put("H", [1])  # belongs to the OH
+    assert ch.repair() == 2 and list(ch.labels) == [good]

@@ -93,7 +93,7 @@ class SpectrumPlot:
         self.lo, self.hi = np.arange(-5, 100, 2.0), np.arange(100, 801, 10.0)
         t, kind = LossTables(), np.asarray(run["loss_kind"])
         self.area = run["box"][0] * run["box"][1]
-        valence = ~np.isin(kind, ["CK", "NK"])
+        valence = ~np.isin(kind, ["CK", "NK", "knock-on"])
         per_dose = valence.sum() / float(run["loss_dose"].max())
         # a blur of 2 eV, so that the sharp thresholds of the model do not look like measured steps
         E = np.arange(0, 800, 0.25)
@@ -414,6 +414,7 @@ class DamageMovie:
                 s_ = f"{span[0]:.2f} to {span[1]:.2f}"
                 words.append((x + PANEL, y - 12, s_, 19, GRAY, "rs", False))
         seen = sorted({j for k in range(self.k[i] + 1) for j in self.rows[k]["done"]})
+        seen = [j for j in seen if self.run["loss_kind"][j] != "knock-on"]
         out[H - BOTTOM + 16 :, GAP : W - GAP] = self.plot.draw(D, self.run["loss_E"][seen])
         facts = (
             f"{D * self.box[0] * self.box[1]:,.0f} beam electrons at 300 kV, {len(seen):,} energy "

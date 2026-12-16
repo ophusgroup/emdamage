@@ -22,13 +22,16 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.spatial import cKDTree
 
+from .events import KnockOn
 from .scene import Scene
 from .species import NICE, molecules
+from .units import MASS, SYMBOL
 
 TRAPPED = 0.03  # share of electrons that do not return to a positive ion
 HOLE0 = 10.0  # ionization threshold used in tracks.py
 PROTON_TRANSFER = 1.0  # released by H2O+ + H2O -> H3O+ + OH
 BOND = 5.2  # O-H bond energy
+BOND_CH = 4.3  # C-H bond energy
 P_CARBOXYL = 0.3  # ionization of protein within 8 A of a carboxylate removes CO2 (assumed)
 REACH = 3.0  # A, distance at which a diffusing H atom reacts with a radical (assumed)
 REACH_H2 = 4.0  # A, OH takes an H from H2 this close between losses: OH + H2 -> H2O + H (assumed)
@@ -43,6 +46,8 @@ CAPTURE = {
     ("C*", "OH"): 2.0,
     ("C*", "C*"): 1.75,
 }
+# number of H and O atoms of each ion and radical
+COMPOSITION = {"OH": (1, 1), "H": (1, 0), "H3O+": (3, 1), "OH-": (1, 1), "H2O+": (2, 1)}
 
 
 class Chemistry:
@@ -116,6 +121,29 @@ class Chemistry:
     def label_list(self) -> list[tuple[str, list[int]]]:
         """All labels, in the form that `Engine.set_labels` takes."""
         return list(self.labels.values())
+
+    def repair(self) -> int:
+        """Drop labels that share an atom with another one, or that do not have the right atoms.
+
+        This can happen when several radicals are in contact and pass H atoms on. `claim` finds
+        the radical again at the end of the round. Returns the number of labels dropped.
+        """
+        seen, bad = set(), []
+        for k, (n, at) in self.labels.items():
+            Z = self.sc.Z[at]
+            right = (
+                Z[0] == 6
+                if n == "C*"
+                else ((Z == 1).sum(), (Z == 8).sum()) == COMPOSITION[n]
+                and len(Z) == sum(COMPOSITION[n])
+            )
+            if right and not seen & set(at):
+                seen |= set(at)
+            else:
+                bad.append(k)
+        for k in bad:
+            self.log.append((f"label {self.labels.pop(k)[0]} dropped", np.zeros(3)))
+        return len(bad)
 
     def scan(self, p: NDArray) -> None:
         """Find the molecule of every atom, and the intact water molecules that can react."""
@@ -260,7 +288,7 @@ class Chemistry:
                 self.put("C*", at)
                 self.put("H", [h])
                 self.labeled[at + [h]] = True
-                left = max(E - 4.3, 0.3)
+                left = max(E - BOND_CH, 0.3)
                 self.kicks += [([h], 0.5 * left, u), (at, 0.5 * left, "heat")]
                 self.log.append(("H from carbon", p[i].copy()))
                 return True
@@ -339,7 +367,8 @@ class Chemistry:
             return [int(i)] + [int(j) for j in np.flatnonzero(ids == ids[i]) if j != i]
 
         def owner(new, x, reach=5.5):
-            c = np.flatnonzero(lead[new] & ~lab)
+            c = np.flatnonzero(lead[new])
+            c = c[~np.isin(ids[c], ids[lab])]  # no part of it may belong to another label
             if len(c) == 0:
                 return None
             d = np.linalg.norm(mic(p[c] - x), axis=1)
@@ -801,3 +830,47 @@ def excitation(ch: Chemistry, p: NDArray, x: NDArray, channel: str, E: float) ->
         k = ch.ionize_water(p, o, max(E - HOLE0, 0) + PROTON_TRANSFER)
         return [k] if k else []
     return []
+
+
+BEAM_AXIS = np.array([0.0, 0.0, 1.0])  # the beam travels along +z
+
+
+@handler(*(f"knock-on {s}" for s in SYMBOL.values()))
+def knock_on(ch: Chemistry, p: NDArray, x: NDArray, channel: str, E: float) -> None:
+    """A beam electron hits the nucleus of one atom, which receives `E` eV as kinetic energy.
+
+    An H atom that receives more than the energy of its bond to O or C leaves its molecule as a
+    radical, and keeps the rest of the energy. All other atoms only receive the velocity. Whether
+    they break bonds is then up to molecular dynamics.
+    """
+    Z = next(z for z, s in SYMBOL.items() if channel.endswith(" " + s))
+    d = np.where(ch.sc.Z == Z, np.linalg.norm(ch.sc.mic(p - x), axis=1), np.inf)
+    i = int(d.argmin())
+    c = np.sqrt(min(E / KnockOn(Z).E_max, 1.0))
+    a = 2 * np.pi * ch.rng.random()
+    u = np.array([np.cos(a), np.sin(a), 0.0]) * np.sqrt(1 - c * c) + c * BEAM_AXIS
+    ch.log.append((channel, p[i].copy()))
+    if Z == 1 and not ch.labeled[i]:
+        r = np.where(ch.sc.Z > 1, np.linalg.norm(ch.sc.mic(p - p[i]), axis=1), np.inf)
+        o = int(r.argmin())
+        water = o in ch.water_O and o not in ch.used
+        carbon = o < ch.sc.n_protein and ch.sc.Z[o] == 6 and not ch.labeled[o]
+        left = E - (1 + MASS[1] / MASS[int(ch.sc.Z[o])]) * (BOND if water else BOND_CH)
+        if left > 0 and (water or carbon):
+            b = ch.sc.mic(p[i] - p[o])
+            if u @ b < 0 and np.linalg.norm(b - (u @ b) * u) < 0.6:  # it bounces off its partner
+                u = u - 2 * (u @ ch.unit(b)) * ch.unit(b)
+            s = -(u @ b) + np.sqrt(max((u @ b) ** 2 - b @ b + 1.7**2, 0.0))
+            p[i] = p[i] + s * u  # straight flight to a distance of 1.7 A from the partner
+            rest = (
+                [k for k in ch.water_atoms(o) if k != i]
+                if water
+                else [o] + [k for k in ch.h_on(p, o) if k != i]
+            )
+            ch.put("OH" if water else "C*", rest)
+            ch.put("H", [i])
+            ch.labeled[rest + [i]] = True
+            ch.used |= {o}
+            ch.log.append(("H knocked out", p[o].copy()))
+            E = left
+    ch.kicks.append(([i], E, u))

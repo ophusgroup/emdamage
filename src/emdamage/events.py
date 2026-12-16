@@ -16,7 +16,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .tracks import LossTables, simulate_event
-from .units import A0, RY
+from .units import A0, ALPHA, AMU, MASS, MC2, R_E, RY, SYMBOL
 
 if TYPE_CHECKING:
     from .scene import Scene
@@ -166,6 +166,63 @@ class CoreK(Valence):
         )
 
 
+class KnockOn(LossType):
+    """Elastic collisions that give energy directly to the nucleus of one element.
+
+    We use the McKinley-Feshbach cross section without screening. Momentum
+    conservation fixes the angle of the recoil: an atom that receives the energy T moves at an
+    angle with cos^2 = T / T_max to the beam, which travels along +z. Most recoils have a small
+    energy and are therefore nearly perpendicular to the beam.
+
+    Parameters
+    ----------
+    Z : int
+        Atomic number.
+    E_min : float, default 1.0
+        Smallest energy transfer to simulate, eV.
+    beam : float, default 300e3
+        Energy of the beam, eV.
+    """
+
+    kind = "knock-on"
+
+    def __init__(self, Z: int, E_min: float = 1.0, beam: float = 300e3):
+        self.Z, self.E_min, self.name = Z, E_min, f"knock-on {SYMBOL[Z]}"
+        self.b2 = 1 - 1 / (1 + beam / MC2) ** 2
+        self.E_max = 2 * beam * (beam + 2 * MC2) / (MASS[Z] * AMU)
+
+    def cross_section(self, E: float | None = None) -> float:
+        """Cross section for an energy transfer above `E` eV (default E_min), A^2 per atom."""
+        x = self.E_max / (E or self.E_min)
+        if x <= 1:
+            return 0.0
+        s = x - 1 - self.b2 * np.log(x)
+        s += np.pi * self.Z * ALPHA * np.sqrt(self.b2) * (2 * np.sqrt(x) - 2 - np.log(x))
+        return np.pi * (self.Z * R_E) ** 2 * (1 - self.b2) / self.b2**2 * s
+
+    def sample(self, n: int, rng: np.random.Generator) -> NDArray:
+        """Draw `n` energy transfers between E_min and the maximum, eV."""
+        out, c = np.zeros(0), np.pi * self.Z * ALPHA * np.sqrt(self.b2)
+        while len(out) < n:
+            # 1 / T^2 from the Rutherford formula, then accept by the factor of McKinley and Feshbach
+            T = 1 / (1 / self.E_min - rng.random(2 * n + 8) * (1 / self.E_min - 1 / self.E_max))
+            t = T / self.E_max
+            w = 1 - self.b2 * t + c * (np.sqrt(t) - t)
+            out = np.concatenate([out, T[rng.random(len(T)) * (1 + c / 4) < w]])
+        return out[:n]
+
+    def draw(self, scene: Scene, dose: float, rng: np.random.Generator):
+        """Draw all collisions of a run. See `LossType.draw`."""
+        at = np.flatnonzero(scene.Z == self.Z)
+        n = rng.poisson(self.cross_section() * dose * len(at)) if self.E_max > self.E_min else 0
+        x = scene.wrap(scene.pos0[rng.choice(at, n)]) if n else np.zeros((0, 3))
+        return rng.random(n) * dose, x, self.sample(n, rng), np.full(n, self.kind)
+
+    def track(self, scene: Scene, x: NDArray, energy: float, rng: np.random.Generator) -> Track:
+        """One site at the atom that was hit."""
+        return Track([[x, self.name, float(energy)]])
+
+
 class HeatOnly(LossType):
     """Baseline without chemistry: each loss becomes heat in one place.
 
@@ -192,17 +249,19 @@ class HeatOnly(LossType):
         return Track([[x, "heat" if self.energy > 0 else "none", self.energy]])
 
 
-def losses(model: str = "events", energy: float = 30.0) -> list[LossType]:
+def losses(model: str = "events", energy: float = 30.0, knock_on: bool = True) -> list[LossType]:
     """Loss types of one damage model.
 
     Parameters
     ----------
     model : {"events", "heat", "control"}
-        "events" includes ionization, excitation, and secondary electrons. "heat" turns every loss
-        into heat. "control" runs the same steps without energy, which measures the thermal
+        "events" includes ionization, excitation, secondary electrons, and knock-on collisions.
+        "heat" turns every loss into heat. "control" runs the same steps without energy, which measures the thermal
         background.
     energy : float, default 30.0
         Heat per loss for the model "heat", eV.
+    knock_on : bool, default True
+        Include knock-on collisions in the model "events".
 
     Returns
     -------
@@ -211,7 +270,7 @@ def losses(model: str = "events", energy: float = 30.0) -> list[LossType]:
     t = LossTables()
     out = [Valence(t), CoreK(6, 284.0, t), CoreK(7, 401.0, t)]
     if model == "events":
-        return out
+        return out + [KnockOn(Z) for Z in (1, 6, 7, 8, 16) if knock_on]
     return [HeatOnly(x, energy if model == "heat" else 0.0) for x in out]
 
 

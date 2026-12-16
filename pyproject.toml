@@ -8,6 +8,8 @@ version = "0.1.0"
 description = "simulation of electron beam damage in vitreous ice and proteins."
 keywords = ["EM", "TEM", "cryo-EM", "beam damage", "radiolysis", "molecular dynamics"]
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "numba>=0.61",

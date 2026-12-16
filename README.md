@@ -6,6 +6,7 @@
 
 - **Inelastic events**: energy losses from a dielectric model of amorphous ice, K-shell losses of C, N, and O, and tracks of the secondary electrons released by each loss.
 - **Radiation chemistry**: ionization and excitation of water and protein, electrons that return to ions or stay trapped, loss of CO<sub>2</sub> from carboxylates, and reactions between OH, H, and carbon radicals.
+- **Knock-on**: elastic collisions of the beam with single atoms, followed by molecular dynamics.
 - **Molecular dynamics**: relaxation after each event with [SO3LR](https://github.com/general-molecular-simulations/so3lr) (Kabylda, Frank, and coworkers), using a separate charge and spin for each ion and radical. Other potentials can be added.
 - **Imaging**: multislice simulation of plane-wave images with lens aberrations, defocus, shot noise, and CTF correction, with or without solvent.
 - **Movies and analysis**: integrated images as a function of dose, atomic displacements, fading of diffraction, and counts of each chemical species.
@@ -62,13 +63,19 @@ sim.run()
 
 To add a new kind of damage, define a `LossType` in `events.py`, a handler in `chemistry.py`, or both. `scripts/make_library.py` exports the atomic displacements around each event for use in other simulations, in the format described in [docs/event-library.md](docs/event-library.md).
 
-## Limitations
+## Physics
 
-The simulation box is periodic and has no surfaces. Fragments such as CO<sub>2</sub> and H<sub>2</sub> therefore stay in the ice, and we do not model mass loss. We also do not include knock-on displacements, charging of the illuminated area, or motion of the whole film. For ice at 300 kV, we calculate approximately 1 knock-on collision above 5 eV per 3,000 inelastic events.
+The page [docs/physics.md](docs/physics.md) describes each effect in the model: its probability or energy barrier, what it does to the atoms, how we implemented it, and its limitations. The simulations currently include:
 
-Branching ratios for excited water and the yield of trapped electrons come from published measurements and models. Reactions in protein are less well known, and several of their probabilities and capture distances are assumed. For example, we assume that ionization of protein within 8 Å of a carboxylate removes CO<sub>2</sub> in 30% of cases. These constants are marked in `chemistry.py`, and results that depend on them should be treated as qualitative.
+- **Plasmon and valence losses** from a dielectric model of amorphous ice, and core losses of C, N, and O.
+- **Secondary and Auger electrons**, followed until they can no longer excite water.
+- **Ionization and excitation** of water and protein, which produce ions, radicals, H<sub>2</sub>, and CO<sub>2</sub>.
+- **Electron return**, with a small share of electrons that stay trapped in the ice.
+- **Radical reactions**, both during the molecular dynamics and between losses.
+- **Knock-on collisions** that give energy directly to a nucleus. These are rare, with one collision above 5 eV for approximately 4000 inelastic losses in ice at 300 kV.
+- **Heat and motion** of water and protein, from molecular dynamics at 90 K.
 
-We have not yet validated the simulated damage against measurements as a function of dose.
+We have not yet included mass loss at surfaces, bubbles, motion of the whole film, charging of the illuminated area, the energy of electrons below 7.2 eV, or the dependence on temperature and dose rate. Several probabilities for reactions in protein are assumed, for example that ionization within 8 Å of a carboxylate removes CO<sub>2</sub> in 30% of cases. Results that depend on these numbers should be treated as qualitative, since we have not yet validated the simulated damage against measurements as a function of dose.
 
 ## Contributing
 
@@ -78,3 +85,7 @@ Bug reports and pull requests are welcome. Please run the tests and the linter b
 uv run pytest
 uv run ruff check .
 ```
+
+## License
+
+`emdamage` is available under the [MIT license](LICENSE). The SO3LR model weights have their own license, see [Installation](#installation).
