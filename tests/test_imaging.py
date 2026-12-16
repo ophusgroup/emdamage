@@ -88,13 +88,10 @@ def test_smooth_solvent_removes_mean():
 
 
 def test_against_icefwd():
-    """
-    Same atoms, same numbers as the separate icecore code, if a checkout is at hand (ICEFWD_PATH).
-    """
-    root = Path(os.environ.get("ICEFWD_PATH", "~/repos/icecore/forward")).expanduser()
-    if not (root / "icefwd").is_dir():
-        pytest.skip("no icefwd")
-    sys.path.insert(0, str(root))
+    """Images agree with a separate multislice code, in the folder ICEFWD_PATH."""
+    if "ICEFWD_PATH" not in os.environ:
+        pytest.skip("set ICEFWD_PATH to compare")
+    sys.path.insert(0, str(Path(os.environ["ICEFWD_PATH"]).expanduser()))
     pot, opt = (
         importlib.import_module("icefwd.potential"),
         importlib.import_module("icefwd.optics"),
