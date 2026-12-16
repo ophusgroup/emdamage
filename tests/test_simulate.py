@@ -1,4 +1,5 @@
 """The main loop with cheap potentials, so that the tests need neither a GPU nor SO3LR."""
+
 import json
 
 import numpy as np
@@ -40,13 +41,15 @@ def table():
 
 
 def test_spectrum(table):
-    assert 3000 < table.mfp < 4000                                                      # measured 3950 A
-    assert 18 < table.E[table.spec.argmax()] < 23                                       # measured peak 20.4 eV
+    assert 3000 < table.mfp < 4000  # measured 3950 A
+    assert 18 < table.E[table.spec.argmax()] < 23  # measured peak 20.4 eV
     sc = Scene(water(), "still")
     d, x, E, kind = Valence(table).draw(sc, 500.0, np.random.default_rng(0))
-    want = 500 * 20.0 ** 3 / table.mfp
+    want = 500 * 20.0**3 / table.mfp
     assert abs(len(d) - want) < 4 * np.sqrt(want) and set(kind) == {"ice"} and (d < 500).all()
-    assert len(CoreK(6, 284.0, table).draw(sc, 500.0, np.random.default_rng(0))[0]) == 0      # no carbon in water
+    assert (
+        len(CoreK(6, 284.0, table).draw(sc, 500.0, np.random.default_rng(0))[0]) == 0
+    )  # no carbon in water
 
 
 def test_queue_separates():
@@ -65,16 +68,23 @@ def test_queue_separates():
 
 
 def test_event_bookkeeping(tmp_path, table, monkeypatch):
-    """Labels stay consistent with their atoms, every file entry belongs to a frame, and atoms are conserved."""
+    """
+    Labels stay consistent with their atoms, every file entry belongs to a frame, and atoms are
+    conserved.
+    """
     monkeypatch.setenv("EMDAMAGE_DATA", str(tmp_path))
     (tmp_path / "runs").mkdir()
     sc = Scene(water(), "still", seed=1)
-    sim = BeamDamage(sc, [Valence(table)], 8.0, tmp_path / "runs" / "x.npz", seed=2, dsep=9.0, settle=0).run(say=99)
+    sim = BeamDamage(
+        sc, [Valence(table)], 8.0, tmp_path / "runs" / "x.npz", seed=2, dsep=9.0, settle=0
+    ).run(say=99)
     r = np.load(tmp_path / "runs" / "x.npz")
     rows = json.loads(str(r["rows"]))
     assert len(rows) == len(r["frames"]) and len(r["cold"]) == sim.round + 1 == len(r["cold_row"])
     assert abs(rows[-1]["dose"] - 8.0) < 1e-9
-    assert sorted(i for x in rows if x["t"] == 1400 for i in x["done"]) == list(range(len(r["loss_E"])))
+    assert sorted(i for x in rows if x["t"] == 1400 for i in x["done"]) == list(
+        range(len(r["loss_E"]))
+    )
     assert Run("x").losses() == {"ice": len(r["loss_E"])}
     log = {s for s, _ in sim.ch.log}
     assert "ionization" in log and "electron return" in log
@@ -83,17 +93,32 @@ def test_event_bookkeeping(tmp_path, table, monkeypatch):
     want = {"OH": [1, 8], "H": [1], "H3O+": [1, 1, 1, 8]}
     for n, at in sim.ch.labels.values():
         assert sorted(sc.Z[at]) == want[n]
-    assert not any(n == "H" for n, _ in sim.ch.labels.values()) or len(sim.ch.labels) < 3        # free H finds a radical
+    assert (
+        not any(n == "H" for n, _ in sim.ch.labels.values()) or len(sim.ch.labels) < 3
+    )  # free H finds a radical
 
 
 def test_heat_moves_water(tmp_path):
-    """SPC/Fw water through the plain numpy engine: energy goes in, atoms move, and the thermostat cools the box."""
+    """
+    SPC/Fw water through the plain numpy engine: energy goes in, atoms move, and the thermostat
+    cools the box.
+    """
     pytest.importorskip("torch")
     sc = Scene(water(15.0), "spcfw")
     sc.md.gamma = 0.5
     sc.md.run(300.0)
     sc.md.gamma = 0.02
-    sim = BeamDamage(sc, [HeatOnly(Valence(), 30.0)], 6.0, tmp_path / "h.npz", hot=100, cool=50, cold=50, settle=0, seed=1)
+    sim = BeamDamage(
+        sc,
+        [HeatOnly(Valence(), 30.0)],
+        6.0,
+        tmp_path / "h.npz",
+        hot=100,
+        cool=50,
+        cold=50,
+        settle=0,
+        seed=1,
+    )
     sim.run(max_rounds=2, say=99)
     u = np.linalg.norm(sc.pos() - sim.p0, axis=1)
     assert 0.5 < u.max() < 12 and census(sc.pos(), sc.Z, sc.box) == {}
@@ -122,7 +147,12 @@ def test_new_event_type(tmp_path):
         name = "push"
 
         def draw(self, scene, dose, rng):
-            return np.array([0.1, 0.2]), rng.random((2, 3)) * scene.box, np.array([5.0, 5.0]), np.full(2, "push")
+            return (
+                np.array([0.1, 0.2]),
+                rng.random((2, 3)) * scene.box,
+                np.array([5.0, 5.0]),
+                np.full(2, "push"),
+            )
 
         def track(self, scene, x, energy, rng):
             return Track([[x, "push", energy]])
@@ -143,7 +173,10 @@ def test_ice_rules():
     a = 6.4
     f = np.array([[0, 0, 0], [0, 2, 2], [2, 0, 2], [2, 2, 0]]) / 4
     cell = np.concatenate([f, f + 0.25])
-    o = np.concatenate([cell + [i, j, k] for i in range(2) for j in range(2) for k in range(2)]) * a
+    o = (
+        np.concatenate([cell + [i, j, k] for i in range(2) for j in range(2) for k in range(2)])
+        * a
+    )
     d = o[:, None] - o[None]
     d -= 2 * a * np.round(d / (2 * a))
     nb = np.argsort(np.linalg.norm(d, axis=2) + 99 * np.eye(64), axis=1)[:, :4]
@@ -151,7 +184,9 @@ def test_ice_rules():
     h = p[:, 1:].reshape(-1, 3)
     e = h[:, None] - o[None]
     r = np.sort(np.linalg.norm(e - 2 * a * np.round(e / (2 * a)), axis=2), axis=1)
-    assert np.allclose(r[:, 0], 0.9572) and np.allclose(r[:, 1], a * 3 ** 0.5 / 4 - 0.9572)       # along a bond
+    assert np.allclose(r[:, 0], 0.9572) and np.allclose(
+        r[:, 1], a * 3**0.5 / 4 - 0.9572
+    )  # along a bond
     mid = np.sort(np.round(np.mod(h - 1e-9, 2 * a), 6).view("f8,f8,f8"), axis=0)
     assert len(np.unique(mid)) == 128
 
@@ -164,7 +199,10 @@ def test_sites_per_loss(table):
 
 
 def test_labels_follow_radicals():
-    """An OH that takes an H from a neighbor, an H that takes one from water, and an OH that never had a label."""
+    """
+    An OH that takes an H from a neighbor, an H that takes one from water, and an OH that never had
+    a label.
+    """
     sc = Scene(water(), "still")
     ch, rng = Chemistry(sc, np.random.default_rng(0)), np.random.default_rng(1)
     p = sc.pos()
@@ -181,11 +219,39 @@ def test_labels_follow_radicals():
         return q[np.array([np.linalg.norm(sc.mic(p - y), axis=1).min() for y in q]).argmax()]
 
     k1, k2 = ch.put("OH", [a, ga]), ch.put("H", [ha])
-    ch.attach(p, hb, a, [ga], 0.97)               # b gives an H to a, so b is the radical now
-    p[ha] = gap(p[c], 3.0)                        # the free H takes one from c
+    ch.attach(p, hb, a, [ga], 0.97)  # b gives an H to a, so b is the radical now
+    p[ha] = gap(p[c], 3.0)  # the free H takes one from c
     p[hc] = p[ha] + [0.0, 0.0, 0.74]
     ch.follow(p)
     assert ch.labels == {k1: ("OH", [b, gb]), k2: ("OH", [c, gc])}
-    p[he] = gap(p[e], 3.0)                        # e loses an H without notice
+    p[he] = gap(p[e], 3.0)  # e loses an H without notice
     ch.claim(p)
-    assert sorted(ch.label_list()) == sorted([("OH", [b, gb]), ("OH", [c, gc]), ("OH", [e, ge]), ("H", [he])])
+    assert sorted(ch.label_list()) == sorted(
+        [("OH", [b, gb]), ("OH", [c, gc]), ("OH", [e, ge]), ("H", [he])]
+    )
+
+
+def test_resume(tmp_path, monkeypatch):
+    monkeypatch.setenv("EMDAMAGE_DATA", str(tmp_path))
+    (tmp_path / "runs").mkdir()
+
+    def make(name, **kw):
+        return BeamDamage(
+            Scene(water(), "still"),
+            losses("events"),
+            60.0,
+            tmp_path / "runs" / f"{name}.npz",
+            frame_step=10.0,
+            cold=0,
+            dsep=12.0,
+            **kw,
+        )
+
+    whole = make("whole").run(save=1)
+    assert whole.round > 4
+    make("parts").run(max_rounds=3)
+    again = make("parts", resume=True).run()
+    assert again.round == whole.round and not again.q.units
+    a, b = Run("whole"), Run("parts")
+    assert np.array_equal(a.dose, b.dose) and np.allclose(a.pos, b.pos)
+    assert sorted(i for x in b.rows for i in x["done"]) == list(range(len(b.file["loss_E"])))

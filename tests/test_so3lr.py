@@ -1,4 +1,8 @@
-"""Needs SO3LR and a CUDA GPU: labels change the energy as they should, forces follow the energy, energy is conserved."""
+"""
+Needs SO3LR and a CUDA GPU: labels change the energy as they should, forces follow the energy,
+energy is conserved.
+"""
+
 import numpy as np
 import pytest
 
@@ -15,7 +19,9 @@ from emdamage.scene import Scene  # noqa: E402
 def scene():
     L = 30.0
     p = water_block([L] * 3)
-    sc = Scene(dict(pos=p, Z=np.tile([8, 1, 1], len(p) // 3), box=np.array([L] * 3)), "so3lr-tauri-m")
+    sc = Scene(
+        dict(pos=p, Z=np.tile([8, 1, 1], len(p) // 3), box=np.array([L] * 3)), "so3lr-tauri-m"
+    )
     sc.md.gamma = 1.0
     sc.md.run(300.0)
     return sc

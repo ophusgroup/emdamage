@@ -1,8 +1,11 @@
-"""Amorphous ice, from one of two starts. Writes boxes/<out>.npz. Equilibrate it with the potential of the beam run.
+"""Make a box of amorphous ice with the SPC/Fw water model.
 
-Default: quench flexible SPC/Fw water at fixed density. Cooling in picoseconds leaves the diffraction ring near 3.4 A.
---network file.npz: oxygens of a four-fold network (positions, nbrs, cell), with H added by the ice rules, then a short
-SPC/Fw run at 90 K that removes strain. Good networks keep the ring near the 3.7 A of low-density amorphous ice."""
+By default we quench liquid water at fixed density. Cooling within picoseconds leaves the first
+diffraction ring near 3.4 A, while low-density amorphous ice has it at 3.7 A. With --network we
+start from a four-fold network of oxygen atoms instead (see make_network.py), add hydrogen atoms by
+the ice rules, and relax at 90 K.
+"""
+
 import argparse
 import time
 
@@ -40,10 +43,18 @@ pot = SPCFw(n, box, device=a.device)
 if a.network:
     plan = [(np.full(3000, 90.0), 0.1, 1.0), (np.full(int(a.relax_ps * 2000), 90.0), 0.5, 0.02)]
 else:
-    T = np.concatenate([np.full(int(a.liquid_ps * 1000), 300.0), np.linspace(300, 90, int(a.quench_ps * 1000)), np.full(2000, 90.0)])
+    T = np.concatenate(
+        [
+            np.full(int(a.liquid_ps * 1000), 300.0),
+            np.linspace(300, 90, int(a.quench_ps * 1000)),
+            np.full(2000, 90.0),
+        ]
+    )
     plan = [(np.full(2000, 300.0), 0.2, 0.1), (T, 1.0, 0.005)]
 for k, (T, dt, gamma) in enumerate(plan):
-    pos, v, _ = run_langevin(pot, pos, T, dt=dt, gamma=gamma, vel=v, seed=a.seed + k, log=5000 if k else None)
+    pos, v, _ = run_langevin(
+        pot, pos, T, dt=dt, gamma=gamma, vel=v, seed=a.seed + k, log=5000 if k else None
+    )
 f = data_root() / "boxes" / f"{out}.npz"
 f.parent.mkdir(parents=True, exist_ok=True)
 np.savez(f, pos=pos.cpu().numpy(), vel=v.cpu().numpy(), Z=np.tile([8, 1, 1], n), box=box)

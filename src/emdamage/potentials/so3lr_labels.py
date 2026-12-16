@@ -1,28 +1,42 @@
-"""Charge and spin labels on local clusters for SO3LR.
+"""Charge and spin of clusters of atoms for the standard SO3LR calculator.
 
-SO3LR takes the total charge Q and the number of unpaired electrons S of the whole system, and shares
-them over all atoms. In a large box the label of one ion or radical is then diluted to nothing. Here
-each atom belongs to a segment with its own (Q, S), and the label is shared only within the segment.
-The final charge correction, which makes the predicted charges add up to Q, is also done per segment.
+`so3lr` does the same for the fast engine. This version works with the ASE calculator and serves to
+fit corrections. Each atom belongs to a segment with its own charge and number of unpaired
+electrons. Segments should look like the training structures: an ion or radical with the few
+molecules around it. Segment 0 is the rest of the box, which is neutral with closed shells.
 
-No weights change. Segments should look like the training structures: an ion or radical with the few
-molecules around it. Segment 0 is the rest of the box, neutral and closed shell.
-
-Use: patch() once, then set_labels(seg, Q, S) before making a calculator (labels are compiled in).
+Call `patch` once, then `set_labels` before making a calculator, since labels are compiled in.
 """
+
 from __future__ import annotations
 
 import numpy as np
+from numpy.typing import NDArray
 
 LABEL: dict = dict(seg=None, Q=None, S=None)
 
 
-def set_labels(seg=None, Q=None, S=None):
-    LABEL.update(seg=None if seg is None else np.asarray(seg, np.int32),
-                 Q=None if Q is None else np.asarray(Q, float), S=None if S is None else np.asarray(S, float))
+def set_labels(
+    seg: NDArray | None = None, Q: NDArray | None = None, S: NDArray | None = None
+) -> None:
+    """Set the labels for the next calculator.
+
+    Parameters
+    ----------
+    seg : array_like, optional
+        Segment of each atom, (N,).
+    Q, S : array_like, optional
+        Charge and number of unpaired electrons of each segment.
+    """
+    LABEL.update(
+        seg=None if seg is None else np.asarray(seg, np.int32),
+        Q=None if Q is None else np.asarray(Q, float),
+        S=None if S is None else np.asarray(S, float),
+    )
 
 
-def patch():
+def patch() -> None:
+    """Replace the charge and spin embedding of SO3LR by one that works per segment."""
     import flax.linen as nn
     import jax
     import jax.numpy as jnp
@@ -33,7 +47,7 @@ def patch():
         return
     Residual = E.Residual
 
-    class ChargeSpinEmbedSparse(nn.Module):           # same name and parameters as the original
+    class ChargeSpinEmbedSparse(nn.Module):  # same name and parameters as the original
         num_features: int
         activation_fn: str = "silu"
         zmax: int = 118
@@ -52,22 +66,28 @@ def patch():
             y = nn.softplus((q * k).sum(-1) / jnp.sqrt(self.num_features))
             den = jax.ops.segment_sum(y, segment_ids=seg, num_segments=nseg)
             a = psi[seg] * y / jnp.where(den > 0, den, 1.0)[seg]
-            return Residual(use_bias=False, activation_fn=getattr(jax.nn, self.activation_fn))(a[:, None] * v)
+            return Residual(use_bias=False, activation_fn=getattr(jax.nn, self.activation_fn))(
+                a[:, None] * v
+            )
 
     E.ChargeSpinEmbedSparse = ChargeSpinEmbedSparse
     orig = O.PartialChargesSparse.__call__
 
     def charges(self, inputs, *args, **kwargs):
         if LABEL["seg"] is not None:
-            inputs = dict(inputs, residue_charge=jnp.asarray(LABEL["Q"])[None], residue_segments=jnp.asarray(LABEL["seg"]))
+            inputs = dict(
+                inputs,
+                residue_charge=jnp.asarray(LABEL["Q"])[None],
+                residue_segments=jnp.asarray(LABEL["seg"]),
+            )
         return orig(self, inputs, *args, **kwargs)
 
     O.PartialChargesSparse.__call__ = charges
     E._emdamage = True
 
 
-def cluster(pos, centers, n_mol, box=None):
-    """Atoms of the n_mol molecules (O, H, H order) nearest to any of the center points."""
+def cluster(pos: NDArray, centers: NDArray, n_mol: int, box: NDArray | None = None) -> NDArray:
+    """Atoms of the `n_mol` molecules (ordered O, H, H) nearest to any of the center points."""
     O = pos[::3]
     d = np.full(len(O), np.inf)
     for c in np.atleast_2d(centers):

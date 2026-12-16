@@ -1,23 +1,29 @@
-"""SO3LR Tauri on the GPU with a charge and spin label on every fragment, and its MD loop.
-
-SO3LR's fast engine gives each atom an embedding row that depends on its element and on the total
-charge and spin of the whole system. Here the table of rows is extended with one row per element of
-each fragment in FRAGMENTS, computed as if the fragment were the whole system. An atom then carries
-row + NROW * segment in one integer, which follows the engine's own spatial sorting. Segment 0 is
-everything without a label. The final charge correction, which makes predicted charges add up, is done
-inside each segment, so an ion keeps its charge and a radical stays neutral.
-
-No weights change, and relabeling needs no recompile: the label array is an argument.
 """
+The machine-learned potential SO3LR Tauri on a GPU, with a charge and a spin for every ion and
+radical.
+
+SO3LR embeds each atom with a vector that depends on its element, and on the total charge and spin
+of the whole system. In a large box, the charge of one ion would then spread over all atoms. Here
+we extend the table of these vectors with one row per element of each fragment in FRAGMENTS,
+calculated as if the fragment were the whole system. Each atom carries one integer that holds its
+row and its fragment. The last step of the model, which makes the predicted charges add up, is done
+inside each fragment. An ion therefore keeps its charge and a radical stays neutral.
+
+This changes the program when it starts, and changes none of the weights. New labels need no
+compilation.
+"""
+
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Sequence
 
 import jax
 
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
+from numpy.typing import NDArray  # noqa: E402
 
 from ..units import ACC, KB, MASS, data_root  # noqa: E402
 
@@ -30,7 +36,7 @@ FRAGMENTS = {
     "H3O+": ({1: 3, 8: 1}, 1, 0),
     "OH-": ({1: 1, 8: 1}, -1, 0),
     "H2O+": ({1: 2, 8: 1}, 1, 1),
-    "C*": ({1: 2, 6: 1}, 0, 1),           # carbon radical, CH2 group
+    "C*": ({1: 2, 6: 1}, 0, 1),  # carbon radical, CH2 group
 }
 ROW = {("", z): i for i, z in enumerate(ELEMENTS)}
 ROWQ = [0.0] * len(ELEMENTS)
@@ -41,6 +47,7 @@ for _k, (_c, _q, _s) in FRAGMENTS.items():
 
 
 def _patch(E):
+    """Replace four methods of the SO3LR engine class `E.FlashSO3LR` by versions with fragments."""
     C = E.FlashSO3LR
     if getattr(C, "_emdamage", False):
         return
@@ -51,7 +58,9 @@ def _patch(E):
         rows = [embed(self, jnp.asarray(ELEMENTS), jnp.ones(len(ELEMENTS), dt), 0.0, 0.0)]
         for c, q, s in FRAGMENTS.values():
             z = sorted(c)
-            rows.append(embed(self, jnp.asarray(z), jnp.asarray([c[k] for k in z], dt), float(q), float(s)))
+            rows.append(
+                embed(self, jnp.asarray(z), jnp.asarray([c[k] for k in z], dt), float(q), float(s))
+            )
         return jnp.concatenate(rows)
 
     @contextlib.contextmanager
@@ -67,12 +76,14 @@ def _patch(E):
         return jax.ops.segment_sum(v, self.seg, NSEG)
 
     def equilibrated(self, raw_q):
-        if self.seg is None:                         # outside the program: So3.charges does it
+        if self.seg is None:  # outside the program: So3.charges does it
             return raw_q
         acc = jnp.float64
         n = jnp.maximum(seg_sum(self, jnp.ones_like(raw_q)), 1)
         Q = seg_sum(self, jnp.asarray(ROWQ, raw_q.dtype)[self.elem]) / n
-        miss = ((Q.astype(acc) - seg_sum(self, raw_q.astype(acc))) / n.astype(acc)).astype(raw_q.dtype)
+        miss = ((Q.astype(acc) - seg_sum(self, raw_q.astype(acc))) / n.astype(acc)).astype(
+            raw_q.dtype
+        )
         return raw_q + miss[self.seg]
 
     def head_tail(self, x, e_atom, gq, ga0, gc6, pos3):
@@ -85,8 +96,26 @@ def _patch(E):
     C._emdamage = True
 
 
-def packed(Z, labels=()):
-    """Label array for atoms Z. labels: list of (fragment name, atom indices)."""
+def packed(Z: NDArray, labels: Sequence[tuple[str, Sequence[int]]] = ()) -> NDArray:
+    """Label array of the engine: row of the embedding table + NROW * fragment.
+
+    Parameters
+    ----------
+    Z : NDArray
+        Atomic numbers, (N,).
+    labels : sequence of tuple
+        Name of each fragment and the indices of its atoms.
+
+    Returns
+    -------
+    NDArray
+        One integer per atom, (N,).
+
+    Raises
+    ------
+    ValueError
+        If fragments share an atom, or do not have the composition of their entry in FRAGMENTS.
+    """
     Z = np.asarray(Z)
     row = np.array([ROW[("", int(z))] for z in ELEMENTS], np.int32)[np.searchsorted(ELEMENTS, Z)]
     seg = np.zeros(len(Z), np.int32)
@@ -106,23 +135,66 @@ def packed(Z, labels=()):
 
 
 class So3:
-    """SO3LR engine for a fixed list of atoms in a periodic orthorhombic box."""
+    """SO3LR for a fixed list of atoms in a periodic orthorhombic box.
 
-    def __init__(self, Z, pos, box, model="so3lr-tauri-m", precision="mixed", kernels="nvt", lr_cutoff=12.0, skin=0.8):
+    Parameters
+    ----------
+    Z, pos, box : NDArray
+        Atomic numbers, positions in A, and box lengths in A.
+    model : str, default "so3lr-tauri-m"
+        Name of the SO3LR model.
+    precision, kernels : str
+        Settings of the SO3LR engine.
+    lr_cutoff : float, default 12.0
+        Cutoff of the long-range part in real space, A.
+    skin : float, default 0.8
+        Extra distance of the neighbor list, A.
+    """
+
+    def __init__(
+        self,
+        Z,
+        pos,
+        box,
+        model="so3lr-tauri-m",
+        precision="mixed",
+        kernels="nvt",
+        lr_cutoff=12.0,
+        skin=0.8,
+    ):
         from ase import Atoms
         from so3lr import kspace_defaults as K
         from so3lr.flash import engine as E
         from so3lr.flash.md import SinglePoints, build_engine
+
         _patch(E)
         box = np.asarray(box, float)
         at = Atoms(numbers=Z, positions=np.mod(pos, box), cell=np.diag(box), pbc=True)
-        st = dict(model_path=model, lr_cutoff=lr_cutoff, dispersion_damping=2.0, precision=precision, engine="flash",
-                  kspace_electrostatics="pme", kspace_smearing=K.DEFAULT_KSPACE_SMEARING, kspace_spacing=K.DEFAULT_KSPACE_SPACING,
-                  flash_mode="fast", flash_kernels="cuda")
+        st = dict(
+            model_path=model,
+            lr_cutoff=lr_cutoff,
+            dispersion_damping=2.0,
+            precision=precision,
+            engine="flash",
+            kspace_electrostatics="pme",
+            kspace_smearing=K.DEFAULT_KSPACE_SMEARING,
+            kspace_spacing=K.DEFAULT_KSPACE_SPACING,
+            flash_mode="fast",
+            flash_kernels="cuda",
+        )
         sp = SinglePoints(st, task="ase")
         self.Z, self.box, self.skin, self.dtype = np.asarray(Z), box, skin, sp.position_dtype
-        self.eng, staged = build_engine(at, dict(st, ensemble=kernels, total_charge=0, num_unpaired_electrons=0,
-                                                 kspace_remove_net_force=False), sp.dtype)
+        self.eng, staged = build_engine(
+            at,
+            dict(
+                st,
+                ensemble=kernels,
+                total_charge=0,
+                num_unpaired_electrons=0,
+                kspace_remove_net_force=False,
+            ),
+            sp.dtype,
+        )
         if staged:
             raise RuntimeError("expected the jitted mode")
         try:
@@ -133,17 +205,28 @@ class So3:
         self.lab = jnp.asarray(packed(Z))
         self._builds = -1
         self.h_corr = None
-        f = data_root() / "models" / f"h_atom_{model[-1]}.npz"        # optional, made by scripts/fit_h_atom.py
+        f = (
+            data_root() / "models" / f"h_atom_{model[-1]}.npz"
+        )  # optional, made by scripts/fit_h_atom.py
         if f.exists():
             d = np.load(f)
-            self.h_corr = dict(cO=jnp.asarray(d["cO"], jnp.float32), cH=jnp.asarray(d["cH"], jnp.float32),
-                               cen=jnp.asarray(d["centers"], jnp.float32), wid=float(d["width"]), rc=float(d["rc"]))
+            self.h_corr = dict(
+                cO=jnp.asarray(d["cO"], jnp.float32),
+                cH=jnp.asarray(d["cH"], jnp.float32),
+                cen=jnp.asarray(d["centers"], jnp.float32),
+                wid=float(d["width"]),
+                rc=float(d["rc"]),
+            )
 
-    def set_labels(self, labels):
+    def set_labels(self, labels: Sequence[tuple[str, Sequence[int]]]) -> None:
+        """Declare the ions and radicals, see `packed`."""
         self.lab = jnp.asarray(packed(self.Z, labels))
 
     # programs: the label array is an argument
     def _programs(self):
+        """
+        Compile the energy function and the start of the neighbor list. The labels are an argument.
+        """
         eng = self.eng
         if self._builds == eng.builds:
             return
@@ -156,8 +239,11 @@ class So3:
 
         def init(R, L, lab):
             rc, K, nc = eng._skin_layout(self.skin)
-            perm, Rs, z, el = eng.cuda_kernels.slab_sort(R, L, zL, lab) if eng.sort_atoms else (
-                jnp.arange(eng.n, dtype=jnp.int32), R, zL, lab)
+            perm, Rs, z, el = (
+                eng.cuda_kernels.slab_sort(R, L, zL, lab)
+                if eng.sort_atoms
+                else (jnp.arange(eng.n, dtype=jnp.int32), R, zL, lab)
+            )
             nb, cnt = eng.cuda_kernels.build_skin(eng._pos3(Rs), rc, K, nc, L)
             return Rs.astype(jnp.float64), perm, z, el, nb, cnt, L.astype(jnp.float64)
 
@@ -165,6 +251,7 @@ class So3:
 
     @contextlib.contextmanager
     def _with(self, lab):
+        """Use the label array `lab` inside a with block."""
         keep = self.eng.elem
         self.eng.elem = lab
         try:
@@ -172,7 +259,8 @@ class So3:
         finally:
             self.eng.elem = keep
 
-    def energy_forces(self, pos):
+    def energy_forces(self, pos: NDArray) -> tuple[float, NDArray]:
+        """Energy in eV and forces in eV/A."""
         R = jnp.asarray(np.mod(pos, self.box), self.dtype)
         for _ in range(8):
             self._programs()
@@ -182,7 +270,8 @@ class So3:
                 return float(e), np.asarray(f, np.float64)
         raise RuntimeError("tables keep overflowing")
 
-    def charges(self, pos):
+    def charges(self, pos: NDArray) -> NDArray:
+        """Partial charge of every atom, in elementary charges."""
         with self._with(self.lab):
             self.eng._stage_cache = None
             q, _, _ = self.eng.observables(jnp.asarray(np.mod(pos, self.box), self.dtype))
@@ -194,9 +283,40 @@ class So3:
 
 
 class Dynamics:
-    """The Engine interface of potentials.base, with the whole time loop compiled for the GPU."""
+    """Molecular dynamics with SO3LR, with the whole time loop compiled for the GPU.
 
-    def __init__(self, so3: So3, pos, vel, T=90.0, dt_max=0.5, dt_min=0.02, dx_max=0.05, gamma=0.02, seed=0):
+    The interface is `base.Engine`, and the method is that of `base.Verlet`.
+
+    Parameters
+    ----------
+    so3 : So3
+        The potential.
+    pos, vel : NDArray
+        Positions in A and velocities in A/fs, (N, 3).
+    T : float, default 90.0
+        Temperature of the bath, K.
+    dt_max, dt_min : float
+        Limits of the time step, fs.
+    dx_max : float, default 0.05
+        Largest motion of one atom in one step, A.
+    gamma : float, default 0.02
+        Friction of the bath, 1/fs.
+    seed : int, default 0
+        Seed of the thermal noise.
+    """
+
+    def __init__(
+        self,
+        so3: So3,
+        pos: NDArray,
+        vel: NDArray,
+        T: float = 90.0,
+        dt_max: float = 0.5,
+        dt_min: float = 0.02,
+        dx_max: float = 0.05,
+        gamma: float = 0.02,
+        seed: int = 0,
+    ):
         self.s = so3
         n = len(so3.Z)
         self.mass = jnp.asarray([MASS[int(z)] for z in so3.Z], jnp.float32)[:, None]
@@ -210,32 +330,46 @@ class Dynamics:
         self.p_h = jax.jit(self._h_atoms)
         self.hx = (jnp.full(NH, -1, jnp.int32), jnp.full(n, 2, jnp.int32))
 
-    def set_labels(self, labels):
-        """Fragment labels, and the pair correction for free H atoms (scripts/fit_h_atom.py), which acts
-        on atoms without a label."""
+    def set_labels(self, labels: list[tuple[str, list[int]]]) -> None:
+        """Declare the ions and radicals.
+
+        This also sets the atoms between which the correction for free H atoms acts, see
+        scripts/fit_h_atom.py.
+        """
         self.s.set_labels(labels)
         h = [at[0] for n, at in labels if n == "H"][:NH]
         cls = np.where(self.s.Z == 1, 1, 0)
         for _, at in labels:
             cls[np.asarray(at, int)] = 2
-        self.hx = (jnp.asarray(np.array(h + [-1] * (NH - len(h)), np.int32)), jnp.asarray(cls.astype(np.int32)))
+        self.hx = (
+            jnp.asarray(np.array(h + [-1] * (NH - len(h)), np.int32)),
+            jnp.asarray(cls.astype(np.int32)),
+        )
 
-    def set_state(self, pos, vel):
+    def set_state(self, pos: NDArray, vel: NDArray) -> None:
+        """Set positions and velocities."""
         self.pos, self.vel = jnp.asarray(pos, jnp.float64), jnp.asarray(vel, jnp.float32)
         self.restart()
 
-    def set_velocity(self, vel):
+    def set_velocity(self, vel: NDArray) -> None:
+        """Set velocities only."""
         self.vel = jnp.asarray(vel, jnp.float32)
 
-    def set_bath(self, mask=None):
-        self.bath = jnp.asarray(np.ones(len(self.s.Z)) if mask is None else mask, jnp.float32)[:, None]
+    def set_bath(self, mask: NDArray | None = None) -> None:
+        """Couple some atoms to the bath, or all if `mask` is None."""
+        self.bath = jnp.asarray(np.ones(len(self.s.Z)) if mask is None else mask, jnp.float32)[
+            :, None
+        ]
 
-    def set_free(self, mask=None):
-        self.free = jnp.asarray(np.ones(len(self.s.Z)) if mask is None else mask, jnp.float32)[:, None]
+    def set_free(self, mask: NDArray | None = None) -> None:
+        """Let some atoms move, or all if `mask` is None."""
+        self.free = jnp.asarray(np.ones(len(self.s.Z)) if mask is None else mask, jnp.float32)[
+            :, None
+        ]
         self.vel = self.vel * self.free
 
     def _h_atoms(self, R, hx):
-        """Energy and forces of the correction between free H atoms and unlabeled atoms."""
+        """Energy and forces of the correction between free H atoms and atoms without a label."""
         c = self.s.h_corr
         if c is None:
             return 0.0, 0.0
@@ -251,6 +385,7 @@ class Dynamics:
             b = jnp.exp(-0.5 * ((jnp.maximum(r, 0.8) - c["cen"]) / c["wid"]) ** 2)
             co = jnp.where(cls[None, :, None] == 0, c["cO"], c["cH"])
             return jnp.where(on, (b * co).sum(-1) * (1 - r2 / c["rc"] ** 2) ** 2, 0.0).sum()
+
         v, g = jax.value_and_grad(e)(R)
         return v, -g.astype(jnp.float32)
 
@@ -271,6 +406,7 @@ class Dynamics:
         return e, f, o, vl
 
     def _loop(self, k):
+        """Compiled loop of at most `k` time steps."""
         s = self.s
         s._programs()
         if k in s.p_loop:
@@ -285,7 +421,9 @@ class Dynamics:
             dt = (2 * dx_max / (v + jnp.sqrt(v * v + 2 * a * dx_max) + 1e-12)).min()
             dt = jnp.clip(dt, dt_min, dt_max)
             go = (t < t_stop) & (over == 0)
-            dt = jnp.where(go, jnp.minimum(dt, (t_stop - t).astype(jnp.float32)), 0.0).astype(jnp.float32)
+            dt = jnp.where(go, jnp.minimum(dt, (t_stop - t).astype(jnp.float32)), 0.0).astype(
+                jnp.float32
+            )
             V1 = V + 0.5 * dt * ACC * F / m * free
             R1 = R + (dt * V1).astype(jnp.float64)
             e1, F1, o, vl1 = self._force(R1, lab, vl, hx)
@@ -293,7 +431,11 @@ class Dynamics:
             V1 = V1 + 0.5 * dt * ACC * F1 / m * free
             key, sub = jax.random.split(key)
             c1 = jnp.exp(-gamma * bath * dt)
-            V1 = (c1 * V1 + jnp.sqrt((1 - c1 * c1) * KB * T * ACC / m) * jax.random.normal(sub, V.shape, jnp.float32)) * free
+            V1 = (
+                c1 * V1
+                + jnp.sqrt((1 - c1 * c1) * KB * T * ACC / m)
+                * jax.random.normal(sub, V.shape, jnp.float32)
+            ) * free
             bad = (o != 0) | ~go
             pick = lambda x, y: jax.tree.map(lambda p, q: jnp.where(bad, p, q), x, y)  # noqa: E731
             R, V, F = pick(R, R1), pick(V, V1), pick(F, F1)
@@ -302,13 +444,19 @@ class Dynamics:
 
         def loop(c, hx, lab, free, bath, T, gamma, t_stop):
             go = lambda s: (s[1] < k) & (s[0][3] < t_stop) & (s[0][7] == 0)  # noqa: E731
-            return jax.lax.while_loop(go, lambda s: (step(s[0], hx, lab, free, bath, T, gamma, t_stop)[0], s[1] + 1), (c, 0))
+            return jax.lax.while_loop(
+                go,
+                lambda s: (step(s[0], hx, lab, free, bath, T, gamma, t_stop)[0], s[1] + 1),
+                (c, 0),
+            )
 
         s.p_loop[k] = jax.jit(loop)
         return s.p_loop[k]
 
-    def restart(self):
-        """After changing positions, labels or the engine's tables."""
+    def restart(self) -> None:
+        """
+        Calculate forces and neighbors again, after a change of positions, labels, or table sizes.
+        """
         s = self.s
         for _ in range(8):
             s._programs()
@@ -322,17 +470,39 @@ class Dynamics:
                 return
         raise RuntimeError("tables keep overflowing")
 
-    def run(self, t_stop, chunk=500):
-        """Advance to t_stop (fs)."""
+    def run(self, t_stop: float, chunk: int = 500) -> None:
+        """Advance to the time `t_stop`, fs.
+
+        Raises
+        ------
+        FloatingPointError
+            If positions are no longer finite.
+        """
         if self.f is None:
             self.restart()
         while self.time < t_stop - 1e-6:
             fn = self._loop(chunk)
-            c = (self.pos, self.vel, self.f, jnp.asarray(self.time), jnp.asarray(self.e, jnp.float64), self.vl, self.key,
-                 jnp.zeros((), jnp.int32))
+            c = (
+                self.pos,
+                self.vel,
+                self.f,
+                jnp.asarray(self.time),
+                jnp.asarray(self.e, jnp.float64),
+                self.vl,
+                self.key,
+                jnp.zeros((), jnp.int32),
+            )
             with jax.default_matmul_precision("highest"):
-                c, done = fn(c, self.hx, self.s.lab, self.free, self.bath, jnp.float32(self.T), jnp.float32(self.gamma),
-                            jnp.asarray(float(t_stop)))
+                c, done = fn(
+                    c,
+                    self.hx,
+                    self.s.lab,
+                    self.free,
+                    self.bath,
+                    jnp.float32(self.T),
+                    jnp.float32(self.gamma),
+                    jnp.asarray(float(t_stop)),
+                )
             self.pos, self.vel, self.f, t, self.e, self.vl, self.key, over = c
             self.time = float(t)
             self.steps += int(done)
@@ -342,8 +512,10 @@ class Dynamics:
             if not bool(jnp.isfinite(self.pos).all()):
                 raise FloatingPointError("positions are not finite")
 
-    def kinetic(self):
+    def kinetic(self) -> float:
+        """Kinetic energy, eV."""
         return float((0.5 * self.mass * self.vel.astype(jnp.float64) ** 2).sum() / ACC)
 
-    def temperature(self):
+    def temperature(self) -> float:
+        """Temperature of the atoms that may move, K."""
         return 2 * self.kinetic() / (3 * float(self.free.sum()) * KB)

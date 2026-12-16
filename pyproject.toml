@@ -5,25 +5,43 @@ build-backend = "hatchling.build"
 [project]
 name = "emdamage"
 version = "0.1.0"
-description = "Molecular dynamics of electron beam damage in ice and protein, and images of it"
+description = "simulation of electron beam damage in vitreous ice and proteins."
+keywords = ["EM", "TEM", "cryo-EM", "beam damage", "radiolysis", "molecular dynamics"]
 readme = "README.md"
-requires-python = ">=3.11"
-dependencies = ["numpy", "scipy", "numba", "pillow", "torch"]
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "numba>=0.61",
+    "numpy>=2",
+    "pillow>=10.1",
+    "scipy>=1.13",
+    "torch>=2.7",
+]
 
 [project.optional-dependencies]
-protein = ["biotite", "hydride"]
-test = ["pytest"]
+so3lr = ["so3lr[cuda12]"]
+protein = ["biotite>=1.2", "hydride>=1.2"]
+
+[dependency-groups]
+test = ["pytest>=8.3.5"]
+dev = [{ include-group = "test" }, "ruff>=0.11.5"]
+
+[tool.uv.sources]
+so3lr = { git = "https://github.com/general-molecular-simulations/so3lr.git", rev = "8d76ce112672c6f5b79b2b49213153dcc3508ace" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/emdamage"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+addopts = ["--import-mode=importlib"]
 testpaths = ["tests"]
 
 [tool.ruff]
-line-length = 160
+line-length = 99
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
-ignore = ["E741", "E402", "E731"]        # l, O and I are fine names for atoms and images
+select = ["E4", "E7", "E9", "F", "I"]
+ignore = ["E731", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/fit_h_atom.py" = ["E402"]
+"tests/test_so3lr.py" = ["E402"]
