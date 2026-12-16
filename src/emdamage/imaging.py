@@ -211,6 +211,48 @@ class Imager:
         return (torch.fft.ifft2(torch.fft.fft2(psi) * self._t(H, torch.complex64)).abs() ** 2).cpu().numpy()
 
 
+class WideField:
+    """Images of one cell inside a field `times` as wide, filled with ice around it. At 2 um defocus, 3 A detail moves sideways
+    by more than 100 A. In a small periodic cell it wraps around and draws a false grid. Here it leaves the cell, and the
+    ice around sends in its own. ice: dict with pos (O, H, H per molecule), box. It stands still."""
+
+    def __init__(self, box, ice, pixel_A=0.33, times=3, slice_A=3.0, optics=None, device="cpu"):
+        self.cell = np.asarray(box, float)
+        self.big = self.cell * [times, times, 1]
+        n = int(round(self.cell[0] / pixel_A / 2)) * 2
+        self.n, self.times, self.at = n, times, times // 2
+        self.crop = np.s_[self.at * n:(self.at + 1) * n, self.at * n:(self.at + 1) * n]
+        self.im = Imager(self.big, n=times * n, slice_A=slice_A, optics=optics, device=device)
+        self.q = self.im.q
+        B = np.asarray(ice["box"], float)
+        m = np.asarray(ice["pos"], float).reshape(-1, 3, 3)
+        m = m - B * np.floor(m[:, :1] / B)
+        k = np.ceil(self.big / B).astype(int)
+        m = np.concatenate([m + B * [a, b, c] for a in range(k[0]) for b in range(k[1]) for c in range(k[2])])
+        lo, hi = self.cell[:2] * self.at, self.cell[:2] * (self.at + 1)
+        m = m[(m[:, 0] < self.big).all(1) & ~((m[:, 0, :2] > lo) & (m[:, 0, :2] < hi)).all(1)]
+        self.pos, self.Z = m.reshape(-1, 3), np.tile([8, 1, 1], len(m))
+
+    def image(self, pos, Z, charges=None):
+        """Noise-free image of the whole field. pos inside the cell."""
+        shift = np.append(self.cell[:2] * self.at, 0.0)
+        p = np.mod(np.asarray(pos, float), self.cell) + shift
+        q = None
+        if charges is not None and len(charges):
+            q = np.array(charges, float)
+            q[:, :3] = np.mod(q[:, :3], self.cell) + shift
+        return self.im.image(self.im.exit_wave(np.concatenate([p, self.pos]), np.concatenate([Z, self.Z]), q)).astype(np.float32)
+
+    def low_pass(self, a, res):
+        """Gaussian filter with half amplitude at the resolution `res` (A)."""
+        return np.fft.ifft2(np.fft.fft2(a) * np.exp(-np.log(2) * (self.q * res) ** 2)).real
+
+    def correct(self, image, eps=0.1):
+        """Projected potential (V A) from an image relative to its mean, by a Wiener filter with the known CTF."""
+        x = np.sin(self.im.opt.chi(self.im.qx, self.im.qy)) * self.im.opt.envelope(self.q)
+        return np.fft.ifft2(np.fft.fft2(image / image.mean() - 1) * 2 * x / (4 * x * x + eps)).real / self.im.sigma
+
+
 def bin_image(a, k):
     n = a.shape[0] // k, a.shape[1] // k
     return a[:n[0] * k, :n[1] * k].reshape(n[0], k, n[1], k).mean((1, 3))

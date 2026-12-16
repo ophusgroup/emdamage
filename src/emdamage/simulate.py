@@ -45,6 +45,7 @@ class BeamDamage:
             for i, g in enumerate(self._clusters(tr.sites)):
                 self.q.add(d[j], [s[0] for s in g], dict(loss=k if i == 0 else -1, sites=g, stops=tr.stops))
         self.n_unit, self.late, self.round = len(self.q.units), [], 0
+        self.steps_E = []                  # (time, number, energy released per reaction or move) at each change of labels
         scene.md.set_bath()
         if settle:
             scene.md.run(scene.md.time + settle)
@@ -86,6 +87,7 @@ class BeamDamage:
         e0, v = float(self.md.e), self.sc.vel()
         self._apply(p, v)
         dE = (e0 - float(self.md.e)) / len(formed)
+        self.steps_E.append((round(self.md.time), len(formed), round(dE, 3)))
         for at in formed:
             at = np.asarray(at)
             ke = 0.5 * (self.sc.mass[at] * v[at] ** 2).sum() / ACC
@@ -170,14 +172,17 @@ class BeamDamage:
                         ch.recombine(p, k)
                     self._apply(p, sc.vel())
             ch.now = t0 + t
+            moved = ch.follow(p) if self.react else []
             got = ch.meet(p) + ch.abstract(p)
-            if got:
-                self._merge(got, p)
+            if got or moved:
+                self._merge(got + moved, p)
         md.set_bath()
         md.gamma = 0.03
         md.run(t0 + self.hot + self.cool)
         p = sc.pos()
         if self.react:
+            ch.follow(p)
+            ch.claim(p)
             self.late = [(at, c, 4.5) for at, c in ch.slow_h(p)] + [(at, c, 1.5) for at, c in ch.proton_return(p)]
         if self.late:
             self._apply(p, sc.vel())
@@ -188,6 +193,7 @@ class BeamDamage:
 
     def save(self):
         self.rec.save(vel=self.sc.vel(), reactions=json.dumps([(s, np.round(c, 1).tolist()) for s, c in self.ch.log]),
+                      released=json.dumps(self.steps_E),
                       end_labels=json.dumps([(n, at) for n, at in self.ch.labels.values()]))
 
     def report(self, t0, s0):

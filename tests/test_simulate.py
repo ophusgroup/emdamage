@@ -6,7 +6,7 @@ import pytest
 
 from emdamage import potentials
 from emdamage.analysis import Run
-from emdamage.chemistry import HANDLERS, handler
+from emdamage.chemistry import HANDLERS, Chemistry, handler
 from emdamage.events import CoreK, HeatOnly, LossType, Queue, Track, Valence, losses
 from emdamage.icebox import protons_on_network, water_block
 from emdamage.potentials.base import Verlet
@@ -161,3 +161,31 @@ def test_sites_per_loss(table):
     rng = np.random.default_rng(5)
     n = np.array([len(simulate_event(table, rng).sites) for _ in range(60000)])
     assert abs(sites_per_loss(table) - n.mean()) < 4 * n.std() / len(n) ** 0.5
+
+
+def test_labels_follow_radicals():
+    """An OH that takes an H from a neighbor, an H that takes one from water, and an OH that never had a label."""
+    sc = Scene(water(), "still")
+    ch, rng = Chemistry(sc, np.random.default_rng(0)), np.random.default_rng(1)
+    p = sc.pos()
+    ch.scan(p)
+    a = int(ch.water_O[0])
+    b = ch.nearest_water(p, p[a], skip=(a,))
+    apart = np.linalg.norm(sc.mic(p[ch.water_O] - p[a]), axis=1)
+    c, e = (int(ch.water_O[i]) for i in np.argsort(apart)[[-1, len(apart) // 2]])
+    (ha, ga), (hb, gb), (hc, gc), (he, ge) = (ch.water_atoms(i)[1:] for i in (a, b, c, e))
+
+    def gap(x, reach):
+        """The emptiest spot near x."""
+        q = x + rng.uniform(-reach, reach, (4000, 3))
+        return q[np.array([np.linalg.norm(sc.mic(p - y), axis=1).min() for y in q]).argmax()]
+
+    k1, k2 = ch.put("OH", [a, ga]), ch.put("H", [ha])
+    ch.attach(p, hb, a, [ga], 0.97)               # b gives an H to a, so b is the radical now
+    p[ha] = gap(p[c], 3.0)                        # the free H takes one from c
+    p[hc] = p[ha] + [0.0, 0.0, 0.74]
+    ch.follow(p)
+    assert ch.labels == {k1: ("OH", [b, gb]), k2: ("OH", [c, gc])}
+    p[he] = gap(p[e], 3.0)                        # e loses an H without notice
+    ch.claim(p)
+    assert sorted(ch.label_list()) == sorted([("OH", [b, gb]), ("OH", [c, gc]), ("OH", [e, ge]), ("H", [he])])

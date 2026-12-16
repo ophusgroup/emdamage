@@ -220,6 +220,77 @@ class Chemistry:
         self.kicks += [([h], 1.7, u), ([i for i in at if i != h], 1.7, "heat")]
         self.log.append(("electron return", p[o].copy()))
 
+    # ---- radicals and protons that moved
+    def follow(self, p):
+        """OH, H and H3O+ can pass their state to a neighbor by taking or giving one H. The label goes along. Finds the new
+        owner from distances: the nearest molecule of the right kind without a label. Returns the atoms involved."""
+        Z, mic = self.sc.Z, self.sc.mic
+        ids, names = molecules(p, Z, self.sc.box)
+        nm = np.array([NICE.get(x, x) for x in names])[ids]
+        lab = np.zeros(len(Z), bool)
+        for _, at in self.labels.values():
+            lab[at] = True
+        lead = {"OH": (nm == "OH") & (Z == 8), "H": nm == "H", "H3O+": (nm == "H3O") & (Z == 8)}
+        kind, moved = {"OH": "OH", "H": "H", "H3O+": "H3O"}, []
+
+        def members(i):
+            return [int(i)] + [int(j) for j in np.flatnonzero(ids == ids[i]) if j != i]
+
+        def owner(new, x, reach=5.5):
+            c = np.flatnonzero(lead[new] & ~lab)
+            if len(c) == 0:
+                return None
+            d = np.linalg.norm(mic(p[c] - x), axis=1)
+            return int(c[d.argmin()]) if d.min() < reach else None
+
+        for k, (n, at) in list(self.labels.items()):
+            if n not in kind:
+                continue
+            i, me = at[0], members(at[0])
+            if nm[i] == kind[n]:
+                if set(me) != set(at):                # same molecule, another H
+                    lab[at], lab[me] = False, True
+                    self.labels[k] = (n, me)
+                    moved.append(sorted(set(me) | set(at)))
+                continue
+            if any(lab[j] for j in me if j not in at):
+                continue                              # two labeled radicals: meet() decides
+            new, what = n, f"{n} moves"
+            if n == "H" and nm[i] == "H2":
+                new, what = "OH", "H takes H from water"
+            elif nm[i] != "H2O":
+                continue
+            c = owner(new, p[i])
+            if c is None:
+                if n == "H" and nm[i] == "H2" and self.sc.n_protein:
+                    q = np.flatnonzero((Z[:self.sc.n_protein] == 6) & ~lab[:self.sc.n_protein])
+                    d = np.linalg.norm(mic(p[q] - p[i]), axis=1)
+                    if d.min() < 4.0:
+                        c, new, what = int(q[d.argmin()]), "C*", "H takes H from carbon"
+                if c is None:
+                    continue
+            to = members(c) if new != "C*" else [c] + self.h_on(p, c)
+            lab[at], lab[to] = False, True
+            self.labels[k] = (new, to)
+            moved.append(sorted(set(me) | set(to)))
+            self.log.append((what, p[c].copy()))
+        return moved
+
+    def claim(self, p):
+        """Before reactions between losses: free H atoms and OH without a label are radicals and get one. OH that can be
+        paired with an H3O without a label is the other half of an ion pair, and proton_return joins those."""
+        sc = self.sc
+        self.scan(p)
+        nm = self.names[self.ids]
+        minus = [int(i) for i in np.flatnonzero((nm == "OH") & (sc.Z == 8) & ~self.labeled)]
+        for i in np.flatnonzero((nm == "H3O") & (sc.Z == 8) & ~self.labeled):
+            if minus:
+                minus.pop(int(np.linalg.norm(sc.mic(p[minus] - p[i]), axis=1).argmin()))
+        for n, at in [("OH", minus), ("H", np.flatnonzero((nm == "H") & ~self.labeled))]:
+            for i in at:
+                self.put(n, [int(i)] + [int(j) for j in self.atoms_of(self.ids[i]) if j != i])
+                self.log.append((f"{n} found without label", p[i].copy()))
+
     # ---- radicals that meet
     def meet(self, p):
         """Pairs of labeled radicals close enough to bond. Their labels go, and the atoms are returned."""

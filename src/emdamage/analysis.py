@@ -92,3 +92,31 @@ def structure_factor_kept(x, ref, w, d):
     q = 2j * np.pi / d * directions()
     A, B = np.exp(q @ ref.T) @ w, np.exp(q @ x.T) @ w
     return float((A.conj() * B).real.sum() / (abs(A) ** 2).sum())
+
+
+def ring(pos, Z, box, lo=0.2, hi=0.42, dq=0.01, per_shell=250, seed=0):
+    """First diffraction ring of ice. Returns (spacing in A, height, spacings, intensity): electron scattering per shell of
+    reciprocal space, over that of the same atoms without any order. Low-density amorphous ice: 3.7 A."""
+    from .imaging import atom_potential_ft
+    L, rng = np.asarray(box, float), np.random.default_rng(seed)
+    n = np.ceil(hi * L).astype(int) + 1
+    g = np.stack(np.meshgrid(*[np.arange(-k, k + 1) for k in n], indexing="ij"), -1).reshape(-1, 3)
+    q = np.linalg.norm(g / L, axis=1)
+    half = (g[:, 2] > 0) | ((g[:, 2] == 0) & ((g[:, 1] > 0) | ((g[:, 1] == 0) & (g[:, 0] > 0))))
+    k = np.where(half & (q > lo) & (q < hi), ((q - lo) / dq).astype(int), -1)
+    Q, S = [], []
+    kinds = np.unique(Z)
+    for j in range(int(round((hi - lo) / dq))):
+        i = rng.permutation(np.flatnonzero(k == j))[:per_shell]
+        if len(i) == 0:
+            continue
+        f = {z: atom_potential_ft(int(z), q[i]) for z in kinds}
+        amp = sum(f[z] * np.array([np.exp(2j * np.pi * (pos[Z == z] / L @ a)).sum() for a in g[i]]) for z in kinds)
+        Q.append(q[i].mean())
+        S.append((abs(amp) ** 2 / sum((Z == z).sum() * f[z] ** 2 for z in kinds)).mean())
+    Q, S = np.array(Q), np.array(S)
+    m = int(S.argmax())
+    w = slice(max(m - 3, 0), m + 4)                  # parabola through the top, which is broad and noisy
+    c = np.polyfit(Q[w], S[w], 2)
+    top = np.clip(-c[1] / (2 * c[0]), Q[w][0], Q[w][-1])
+    return float(1 / top), float(np.polyval(c, top)), 1 / Q, S
