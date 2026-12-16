@@ -7,6 +7,7 @@ dose in e/Å². Read it with numpy.
 |---|---|---|
 | `events` | JSON text | list of N events, fields below |
 | `losses` | JSON text | beam losses behind these events, for example `{"ice": 75, "protein": 4}`. For an unfinished event run: share of the work done times all its losses |
+| `sites_per_loss` | scalar | average number of sites per beam loss in ice, from the track model, over many losses. 1 for heat-only and control runs |
 | `start` | N + 1 | event k owns rows `start[k]:start[k+1]` of the arrays below |
 | `Z` | M | atomic number |
 | `before`, `after` | M × 3 | positions relative to the first site of the event |
@@ -29,6 +30,9 @@ Fields of one event:
 
 One beam loss can give several events, because distant sites of secondary electrons and reactions between losses count separately. Use
 `losses` for rates.
+
+A few losses in a thousand make hundreds of sites, so the number of sites in a short run can be far from the average. To correct for this,
+count the sites in `channels` (without `late heat`), divide by the number of losses, and compare with `sites_per_loss`.
 
 Dose counts finished work: the share of all clusters of sites that were simulated, times the dose of the whole run. Rounds take work out of
 order, so some losses with a lower planned dose may still wait, and others with a higher one may be done.

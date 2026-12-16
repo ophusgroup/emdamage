@@ -7,6 +7,7 @@ import numpy as np
 
 from emdamage.analysis import Run
 from emdamage.species import NICE, molecules
+from emdamage.tracks import LossTables, sites_per_loss
 from emdamage.units import data_root
 
 ap = argparse.ArgumentParser()
@@ -51,7 +52,7 @@ for k in range(1, len(r.k)):
         c = s[0]
         i = np.flatnonzero(near & (u > moved))
         s0, s1 = (Counter(np.array(nm)[np.unique(ids[near])].tolist()) for ids, nm in (prev, now))
-        diff = {x: s1[x] - s0[x] for x in set(s0) | set(s1) if s1[x] != s0[x] and len(x) < 12 and x != "H2O"}
+        diff = {x: s1[x] - s0[x] for x in sorted(set(s0) | set(s1)) if s1[x] != s0[x] and len(x) < 12 and x != "H2O"}
 
         def here(qs):
             out = []
@@ -74,9 +75,10 @@ for k in range(1, len(r.k)):
     prev = now
 out = data_root() / "events" / f"{a.run}.npz"
 out.parent.mkdir(exist_ok=True)
-np.savez_compressed(out, events=json.dumps(ev), losses=json.dumps(r.losses()), start=np.array(start), Z=np.concatenate(zz).astype(np.int8),
-                    before=np.concatenate(bb).astype(np.float32), after=np.concatenate(aa).astype(np.float32), atom=np.concatenate(kk).astype(np.int32),
-                    moved=moved, radius=radius, still=r.still, run=a.run, box=r.box, dose=r.dose[-1])
+per_loss = 1.0 if r.one_site else sites_per_loss(LossTables())
+np.savez_compressed(out, events=json.dumps(ev), losses=json.dumps(r.losses()), sites_per_loss=per_loss, start=np.array(start),
+                    Z=np.concatenate(zz).astype(np.int8), before=np.concatenate(bb).astype(np.float32),
+                    after=np.concatenate(aa).astype(np.float32), atom=np.concatenate(kk).astype(np.int32), moved=moved, radius=radius, still=r.still, run=a.run, box=r.box, dose=r.dose[-1])
 ice = [e["sum_sq_O"] for e in ev if e["medium"] == "ice"]
-print(out, len(ev), "events", dict(Counter(e["medium"] for e in ev)), "from losses", r.losses(), f"{out.stat().st_size / 1e6:.1f} MB; atoms listed per event "
-      f"{np.mean([e['n_moved'] for e in ev]):.0f}, summed squared motion of O per event in ice {np.mean(ice) if ice else 0:.0f} A^2")
+print(out, len(ev), "events", dict(Counter(e["medium"] for e in ev)), "from losses", r.losses(), f"{out.stat().st_size / 1e6:.1f} MB; "
+      f"atoms listed per event {np.mean([e['n_moved'] for e in ev]):.0f}, summed squared motion of O per event in ice {np.mean(ice) if ice else 0:.0f} A^2")

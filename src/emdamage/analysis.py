@@ -35,6 +35,11 @@ class Run:
     def mic(self, d):
         return d - self.box * np.round(d / self.box)
 
+    @property
+    def one_site(self):
+        """True for heat-only and control runs, where every loss is one site."""
+        return {c[0] for x in self.rows for c in x.get("channel", [])} <= {"heat", "none"}
+
     def losses(self):
         """Beam losses behind the events of the run, {medium: number}. In heat-only and control runs this is a plain count.
         An event run takes clusters of sites out of order, and distant ones may come much later than the loss they belong
@@ -42,8 +47,7 @@ class Run:
         f = self.file
         kind = np.where(np.asarray(f["loss_kind"]) == "ice", "ice", "protein")
         done = sorted({i for x in self.rows for i in x["done"]})
-        single = {c[0] for x in self.rows for c in x.get("channel", [])} <= {"heat", "none"}
-        if single or len(done) == len(kind):
+        if self.one_site or len(done) == len(kind):
             return dict(Counter(kind[done].tolist()))
         total = float(f["dose_total"]) if "dose_total" in f.files else float(f["loss_dose"].max())
         return {k: round(float(v * self.dose[-1] / total), 1) for k, v in Counter(kind.tolist()).items()}

@@ -13,7 +13,7 @@ from emdamage.potentials.base import Verlet
 from emdamage.scene import Scene
 from emdamage.simulate import BeamDamage
 from emdamage.species import census
-from emdamage.tracks import LossTables
+from emdamage.tracks import LossTables, simulate_event, sites_per_loss
 
 
 class Still(Verlet):
@@ -152,3 +152,10 @@ def test_ice_rules():
     assert np.allclose(r[:, 0], 0.9572) and np.allclose(r[:, 1], a * 3 ** 0.5 / 4 - 0.9572)       # along a bond
     mid = np.sort(np.round(np.mod(h - 1e-9, 2 * a), 6).view("f8,f8,f8"), axis=0)
     assert len(np.unique(mid)) == 128
+
+
+def test_sites_per_loss(table):
+    """The average over energy ranges agrees with a plain average over 60,000 losses."""
+    rng = np.random.default_rng(5)
+    n = np.array([len(simulate_event(table, rng).sites) for _ in range(60000)])
+    assert abs(sites_per_loss(table) - n.mean()) < 4 * n.std() / len(n) ** 0.5

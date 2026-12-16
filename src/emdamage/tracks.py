@@ -193,3 +193,13 @@ def simulate_event(tab: LossTables, rng, loss=None, Tmax=2.0e4) -> Event:
         ev.heat.append((*p, T))
         ev.electrons.append(tuple(p + thermal_distance(rng, T)))
     return ev
+
+
+def sites_per_loss(tab: LossTables, n=300, seed=0):
+    """Average number of damaged sites per beam loss in ice. Half of all losses make one site and a few in a thousand
+    make hundreds, so a plain average converges slowly. This one simulates n losses in each of ten energy ranges."""
+    rng = np.random.default_rng(seed)
+    E = tab.sample_primary(rng, 2_000_000)
+    k = np.digitize(E, [15, 25, 50, 100, 200, 500, 1000, 2000, 5000])
+    return sum((k == j).mean() * np.mean([len(simulate_event(tab, rng, loss=float(e)).sites) for e in rng.choice(E[k == j], n)])
+               for j in np.unique(k))
