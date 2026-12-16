@@ -8,7 +8,7 @@ from emdamage import potentials
 from emdamage.analysis import Run
 from emdamage.chemistry import HANDLERS, handler
 from emdamage.events import CoreK, HeatOnly, LossType, Queue, Track, Valence, losses
-from emdamage.icebox import water_block
+from emdamage.icebox import protons_on_network, water_block
 from emdamage.potentials.base import Verlet
 from emdamage.scene import Scene
 from emdamage.simulate import BeamDamage
@@ -134,3 +134,21 @@ def test_new_event_type(tmp_path):
 def test_models():
     assert [t.name for t in losses("events")] == ["valence", "CK", "NK"]
     assert losses("control")[0].track(None, np.zeros(3), 20.0, None).sites[0][1] == "none"
+
+
+def test_ice_rules():
+    """Diamond-like network of 64 oxygens: one H on every bond, two on every O."""
+    a = 6.4
+    f = np.array([[0, 0, 0], [0, 2, 2], [2, 0, 2], [2, 2, 0]]) / 4
+    cell = np.concatenate([f, f + 0.25])
+    o = np.concatenate([cell + [i, j, k] for i in range(2) for j in range(2) for k in range(2)]) * a
+    d = o[:, None] - o[None]
+    d -= 2 * a * np.round(d / (2 * a))
+    nb = np.argsort(np.linalg.norm(d, axis=2) + 99 * np.eye(64), axis=1)[:, :4]
+    p = protons_on_network(o, nb, [2 * a] * 3).reshape(-1, 3, 3)
+    h = p[:, 1:].reshape(-1, 3)
+    e = h[:, None] - o[None]
+    r = np.sort(np.linalg.norm(e - 2 * a * np.round(e / (2 * a)), axis=2), axis=1)
+    assert np.allclose(r[:, 0], 0.9572) and np.allclose(r[:, 1], a * 3 ** 0.5 / 4 - 0.9572)       # along a bond
+    mid = np.sort(np.round(np.mod(h - 1e-9, 2 * a), 6).view("f8,f8,f8"), axis=0)
+    assert len(np.unique(mid)) == 128
