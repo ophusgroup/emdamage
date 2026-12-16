@@ -28,11 +28,11 @@ def water_per_A3(density: float = ICE_DENSITY) -> float:
 def data_root() -> Path:
     """Folder that holds all data: boxes, proteins, models, runs, events, and movies.
 
-    Set the environment variable EMDAMAGE_DATA to choose it. The default is ~/data/icecore/damage.
+    Set the environment variable EMDAMAGE_DATA to choose it. The default is ~/data/emdamage.
 
     Returns
     -------
     Path
         The data folder, which may not exist yet.
     """
-    return Path(os.environ.get("EMDAMAGE_DATA", "~/data/icecore/damage")).expanduser()
+    return Path(os.environ.get("EMDAMAGE_DATA", "~/data/emdamage")).expanduser()
