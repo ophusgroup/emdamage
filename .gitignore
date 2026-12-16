@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+# data never goes into this repository
+*.npz
+*.npy
+*.mp4
+*.png
+*.pt
+*.ckpt
+*.msgpack
+*.log

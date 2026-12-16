@@ -1,0 +1,132 @@
+"""The main loop with cheap potentials, so that the tests need neither a GPU nor SO3LR."""
+import json
+
+import numpy as np
+import pytest
+
+from emdamage import potentials
+from emdamage.chemistry import HANDLERS, handler
+from emdamage.events import CoreK, HeatOnly, LossType, Queue, Track, Valence, losses
+from emdamage.icebox import water_block
+from emdamage.potentials.base import Verlet
+from emdamage.scene import Scene
+from emdamage.simulate import BeamDamage
+from emdamage.species import census
+from emdamage.tracks import LossTables
+
+
+class Still(Verlet):
+    """No forces and no motion: shows what the event model itself does to atoms and labels."""
+
+    def __init__(self, Z, pos, vel, box, name, **kw):
+        super().__init__(lambda p: (0.0, np.zeros_like(p)), Z, pos, vel, box, **kw)
+
+    def run(self, t_stop):
+        self.time = float(t_stop)
+
+
+potentials.ENGINES["still"] = Still
+
+
+def water(L=20.0, seed=0):
+    p = water_block([L] * 3, seed=seed)
+    return dict(pos=p, Z=np.tile([8, 1, 1], len(p) // 3), box=np.array([L] * 3))
+
+
+@pytest.fixture(scope="module")
+def table():
+    return LossTables()
+
+
+def test_spectrum(table):
+    assert 3000 < table.mfp < 4000                                                      # measured 3950 A
+    assert 18 < table.E[table.spec.argmax()] < 23                                       # measured peak 20.4 eV
+    sc = Scene(water(), "still")
+    d, x, E, kind = Valence(table).draw(sc, 500.0, np.random.default_rng(0))
+    want = 500 * 20.0 ** 3 / table.mfp
+    assert abs(len(d) - want) < 4 * np.sqrt(want) and set(kind) == {"ice"} and (d < 500).all()
+    assert len(CoreK(6, 284.0, table).draw(sc, 500.0, np.random.default_rng(0))[0]) == 0      # no carbon in water
+
+
+def test_queue_separates():
+    rng = np.random.default_rng(0)
+    q = Queue([60.0] * 3, 18.0, ahead=10)
+    for k in range(60):
+        q.add(k * 0.01, rng.random(3) * 60, k)
+    n = 0
+    while q.units:
+        s = np.concatenate([u[1] for u in q.take()])
+        d = s[:, None] - s[None]
+        r = np.linalg.norm(d - 60 * np.round(d / 60), axis=2) + 99 * np.eye(len(s))
+        assert r.min() >= 18
+        n += len(s)
+    assert n == 60
+
+
+def test_event_bookkeeping(tmp_path, table):
+    """Labels stay consistent with their atoms, every file entry belongs to a frame, and atoms are conserved."""
+    sc = Scene(water(), "still", seed=1)
+    sim = BeamDamage(sc, [Valence(table)], 8.0, tmp_path / "x.npz", seed=2, dsep=9.0, settle=0).run(say=99)
+    r = np.load(tmp_path / "x.npz")
+    rows = json.loads(str(r["rows"]))
+    assert len(rows) == len(r["frames"]) and len(r["cold"]) == sim.round + 1 == len(r["cold_row"])
+    assert abs(rows[-1]["dose"] - 8.0) < 1e-9
+    assert sorted(i for x in rows if x["t"] == 1400 for i in x["done"]) == list(range(len(r["loss_E"])))
+    log = {s for s, _ in sim.ch.log}
+    assert "ionization" in log and "electron return" in log
+    atoms = [i for _, at in sim.ch.labels.values() for i in at]
+    assert len(atoms) == len(set(atoms))
+    want = {"OH": [1, 8], "H": [1], "H3O+": [1, 1, 1, 8]}
+    for n, at in sim.ch.labels.values():
+        assert sorted(sc.Z[at]) == want[n]
+    assert not any(n == "H" for n, _ in sim.ch.labels.values()) or len(sim.ch.labels) < 3        # free H finds a radical
+
+
+def test_heat_moves_water(tmp_path):
+    """SPC/Fw water through the plain numpy engine: energy goes in, atoms move, and the thermostat cools the box."""
+    sc = Scene(water(15.0), "spcfw")
+    sc.md.gamma = 0.5
+    sc.md.run(300.0)
+    sc.md.gamma = 0.02
+    sim = BeamDamage(sc, [HeatOnly(Valence(), 30.0)], 6.0, tmp_path / "h.npz", hot=100, cool=50, cold=50, settle=0, seed=1)
+    sim.run(max_rounds=2, say=99)
+    u = np.linalg.norm(sc.pos() - sim.p0, axis=1)
+    assert 0.5 < u.max() < 12 and census(sc.pos(), sc.Z, sc.box) == {}
+
+
+def test_verlet_conserves_energy():
+    w = water(15.0)
+    sc = Scene(w, "spcfw")
+    sc.md.gamma = 1.0
+    sc.md.run(200.0)
+    sc.md.gamma = 0.0
+    e0 = sc.md.e + sc.md.kinetic()
+    sc.md.run(400.0)
+    assert abs(sc.md.e + sc.md.kinetic() - e0) / len(w["Z"]) < 1e-3
+
+
+def test_new_event_type(tmp_path):
+    """Adding a kind of damage: one class for how often and where, one function for what it does."""
+
+    @handler("push")
+    def push(ch, p, x, channel, E):
+        p[int(np.linalg.norm(ch.sc.mic(p - x), axis=1).argmin())] += 0.5
+
+    class Push(LossType):
+        name = "push"
+
+        def draw(self, scene, dose, rng):
+            return np.array([0.1, 0.2]), rng.random((2, 3)) * scene.box, np.array([5.0, 5.0]), np.full(2, "push")
+
+        def track(self, scene, x, energy, rng):
+            return Track([[x, "push", energy]])
+
+    sc = Scene(water(), "still")
+    sim = BeamDamage(sc, [Push()], 1.0, tmp_path / "p.npz", settle=0, dsep=5.0).run(say=99)
+    assert (np.abs(sc.pos() - sim.p0).max(1) > 0.4).sum() >= 1
+    del HANDLERS["push"]
+
+
+def test_models():
+    assert [t.name for t in losses("events")] == ["valence", "CK", "NK"]
+    assert losses("control")[0].track(None, np.zeros(3), 20.0, None).sites[0][1] == "none"

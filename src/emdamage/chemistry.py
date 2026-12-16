@@ -1,0 +1,455 @@
+"""What an ionization or an excitation does to the atoms, as changes of structure and fragment labels.
+
+Each site becomes products placed by hand, with their labels, plus kinetic energy. The MD
+then does the rest. Sources of the numbers:
+  * branching of excited water: Shin and others 2021, Table 1 (fitted to liquid water yields)
+  * recoil of H: 1.1 to 1.9 eV for the first absorption band of ice
+  * share of freed electrons that stay trapped: G = 0.1 per 100 eV at 77 K over the ionization yield
+  * assumed here: energy split between products, all protein branching, capture distances of radicals,
+    and the rule that every H atom finds a radical before the next loss nearby
+Energies in eV, lengths in A.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from .species import NICE, molecules
+
+TRAPPED = 0.03            # share of electrons that do not return to a positive ion
+HOLE0 = 10.0              # ionization threshold used in tracks.py
+PROTON_TRANSFER = 1.0     # released by H2O+ + H2O -> H3O+ + OH
+BOND = 5.2                # O-H bond energy
+P_CARBOXYL = 0.3          # ionization of protein within 8 A of a carboxylate removes CO2 (assumed)
+REACH = 3.0                # A, distance at which a diffusing H atom reacts with a radical (assumed)
+MIN_AGE = 60.0             # fs a new radical flies before it can bond, so that it can leave its partner
+CAPTURE = {("H", "OH"): 2.0, ("H", "H"): 1.6, ("OH", "OH"): 2.2, ("C*", "H"): 1.9, ("C*", "OH"): 2.0}
+
+
+class Chemistry:
+    def __init__(self, scene, rng, heat_atoms=24):
+        self.sc, self.rng, self.heat_atoms = scene, rng, heat_atoms
+        self.labels: dict[int, tuple[str, list[int]]] = {}
+        self.next, self.now, self.born = 1, 0.0, {}
+        self.electrons = []                     # trapped: x, y, z
+        self.log = []                           # (what, position) of each reaction
+        self.kicks = []                         # (atoms, energy, mode) to apply with the next relabel
+        n = scene.n_protein
+        self.carboxyl = {}
+        if n:
+            m = scene.meta
+            for c in np.unique(m["chain"]):
+                for r in np.unique(m["res_id"][m["chain"] == c]):
+                    k = np.flatnonzero((m["chain"] == c) & (m["res_id"] == r))
+                    g = {str(m["name"][i]): int(i) for i in k}
+                    res = str(m["res"][k[0]])
+                    for want, parent, oo in (("ASP", "CB", ("CG", "OD1", "OD2")), ("GLU", "CG", ("CD", "OE1", "OE2"))):
+                        if res == want:
+                            self.carboxyl[(int(c), int(r), res)] = (g[parent], [g[x] for x in oo])
+                    if "OXT" in g:
+                        self.carboxyl[(int(c), int(r), "CTERM")] = (g["CA"], [g["C"], g["O"], g["OXT"]])
+        self.n_carboxyl0 = len(self.carboxyl)
+        self.lost_co2 = 0
+
+    # ---- bookkeeping
+    def put(self, name, atoms):
+        self.labels[self.next] = (name, [int(a) for a in atoms])
+        self.born[self.next] = self.now
+        self.next += 1
+        return self.next - 1
+
+    def label_list(self):
+        return list(self.labels.values())
+
+    def scan(self, p):
+        """Refresh what every atom belongs to."""
+        sc = self.sc
+        self.ids, names = molecules(p, sc.Z, sc.box)
+        self.names = np.array([NICE.get(x, x) for x in names])
+        self.labeled = np.zeros(len(sc.Z), bool)
+        for _, at in self.labels.values():
+            self.labeled[at] = True
+        # intact free water: O with its two H
+        order = np.argsort(self.ids, kind="stable")
+        start = np.searchsorted(self.ids[order], np.arange(len(names) + 1))
+        self.atoms_of = lambda m: order[start[m]:start[m + 1]]
+        self.water_O = np.array([i for i in np.flatnonzero(sc.Z == 8)
+                                 if self.names[self.ids[i]] == "H2O" and not self.labeled[self.atoms_of(self.ids[i])].any()])
+        self.used = set()
+
+    def nearest_water(self, p, x, skip=()):
+        d = np.linalg.norm(self.sc.mic(p[self.water_O] - x), axis=1)
+        for k in np.argsort(d)[:40]:
+            o = int(self.water_O[k])
+            if o not in self.used and o not in skip:
+                return o
+        return None
+
+    def water_atoms(self, o):
+        a = self.atoms_of(self.ids[o])
+        return [o] + [int(i) for i in a if i != o]
+
+    def acceptor(self, p, o):
+        """Nearest free water to one of the hydrogens of water o: (oxygen, hydrogen)."""
+        best = None
+        for h in self.water_atoms(o)[1:]:
+            a = self.nearest_water(p, p[h], skip=(o,))
+            if a is None:
+                continue
+            d = np.linalg.norm(self.sc.mic(p[a] - p[h]))
+            if best is None or d < best[0]:
+                best = (d, a, h)
+        return None if best is None else best[1:]
+
+    def unit(self, v):
+        return v / max(np.linalg.norm(v), 1e-9)
+
+    # ---- primary processes. Each returns True if it happened
+    def ionize_water(self, p, o, heat):
+        ac = self.acceptor(p, o)
+        if ac is None:
+            return False
+        a, h = ac
+        w, b = self.water_atoms(o), self.water_atoms(a)
+        self.used |= {o, a}
+        p[h] = p[a] + self.sc.mic(p[a] + self.unit(self.sc.mic(p[h] - p[a])) * 1.0 - p[a])
+        oh = [i for i in w if i != h]
+        self.put("OH", oh)
+        ion = self.put("H3O+", b + [h])
+        self.kicks.append((w + b, heat, "heat"))
+        self.log.append(("ionization", p[o].copy()))
+        return ion
+
+    def split_water(self, p, o, E, name="excitation"):
+        """H2O -> H + OH with total energy E above the ground state."""
+        w = self.water_atoms(o)
+        self.used.add(o)
+        h = w[1 + int(self.rng.integers(2))]
+        u = self.unit(self.sc.mic(p[h] - p[o]))
+        p[h] = p[o] + 1.6 * u
+        self.put("OH", [i for i in w if i != h])
+        self.put("H", [h])
+        left = max(E - BOND, 0.3)
+        self.kicks.append(([h], 0.5 * left, u))
+        self.kicks.append(([i for i in w if i != h], 0.5 * left, "heat"))
+        self.log.append((name, p[o].copy()))
+        return True
+
+    def molecular_h2(self, p, o, E):
+        """H2O* + H2O -> H2 + 2 OH (the freed O atom takes an H from a neighbor)."""
+        w = self.water_atoms(o)
+        a = self.nearest_water(p, p[o], skip=(o,))
+        if a is None:
+            return False
+        b = self.water_atoms(a)
+        self.used |= {o, a}
+        h = min(b[1:], key=lambda i: np.linalg.norm(self.sc.mic(p[i] - p[o])))
+        mid = self.unit(self.sc.mic(p[w[1]] - p[o]) + self.sc.mic(p[w[2]] - p[o]))
+        side = self.unit(self.sc.mic(p[w[1]] - p[w[2]]))
+        p[w[1]], p[w[2]] = p[o] + 1.7 * mid + 0.37 * side, p[o] + 1.7 * mid - 0.37 * side
+        p[h] = p[o] + self.unit(self.sc.mic(p[a] - p[o])) * 0.98
+        self.put("OH", [o, h])
+        self.put("OH", [i for i in b if i != h])
+        self.kicks.append((w + b, max(E - 5.8, 0.3), "heat"))
+        self.log.append(("H2 from excitation", p[o].copy()))
+        return True
+
+    def lose_co2(self, p, key, heat):
+        parent, (c, o1, o2) = self.carboxyl.pop(key)
+        if self.labeled[[parent, c, o1, o2]].any():
+            return False
+        u = self.unit(self.sc.mic(p[c] - p[parent]))
+        c0 = p[c].copy()
+        p[c] = p[parent] + 2.4 * u
+        s = self.unit(np.cross(u, np.cross(self.sc.mic(p[o1] - c0), u)))
+        p[o1], p[o2] = p[c] + 1.18 * s, p[c] - 1.18 * s
+        self.put("C*", [parent] + self.h_on(p, parent))
+        self.labeled[[parent, c, o1, o2]] = True
+        self.kicks.append(([parent, c, o1, o2], heat, "heat"))
+        self.log.append(("CO2 from " + key[2], c0))
+        self.lost_co2 += 1
+        return True
+
+    def h_on(self, p, i):
+        d = np.linalg.norm(self.sc.mic(p - p[i]), axis=1)
+        return [int(j) for j in np.flatnonzero((d < 1.25) & (self.sc.Z == 1))]
+
+    def lose_h(self, p, x, E):
+        """C-H -> C* + H at the carbon nearest to x."""
+        Z = self.sc.Z
+        c = np.flatnonzero((Z[:self.sc.n_protein] == 6) & ~self.labeled[:self.sc.n_protein])
+        for i in c[np.argsort(np.linalg.norm(self.sc.mic(p[c] - x), axis=1))[:8]]:
+            hs = self.h_on(p, i)
+            if hs:
+                h = hs[int(self.rng.integers(len(hs)))]
+                u = self.unit(self.sc.mic(p[h] - p[i]))
+                p[h] = p[i] + 1.7 * u
+                at = [int(i)] + [j for j in hs if j != h]
+                self.put("C*", at)
+                self.put("H", [h])
+                self.labeled[at + [h]] = True
+                left = max(E - 4.3, 0.3)
+                self.kicks += [([h], 0.5 * left, u), (at, 0.5 * left, "heat")]
+                self.log.append(("H from carbon", p[i].copy()))
+                return True
+        return False
+
+    def site(self, p, x, channel, E):
+        """One ionized, excited or heated site at x. Returns ids of positive ions that wait for an electron."""
+        return HANDLERS[channel](self, p, x, channel, E) or []
+
+    def in_protein(self, p, x):
+        if not self.sc.n_protein:
+            return False
+        heavy = np.flatnonzero(self.sc.Z > 1)
+        return heavy[np.linalg.norm(self.sc.mic(p[heavy] - x), axis=1).argmin()] < self.sc.n_protein
+
+    def warm(self, p, x, E, n):
+        at = np.argsort(np.linalg.norm(self.sc.mic(p - x), axis=1))[:n]
+        at = [int(i) for i in at if i not in self.used]
+        self.used |= set(at)
+        self.kicks.append((at, E, "heat"))
+
+    def recombine(self, p, k):
+        """H3O+ + electron -> H2O + H (or H2 + OH), with the stored energy (about 3.9 eV) as motion."""
+        name, at = self.labels.pop(k)
+        o, hs = at[0], at[1:]
+        h = hs[int(self.rng.integers(3))]
+        u = self.unit(self.sc.mic(p[h] - p[o]))
+        p[h] = p[o] + 1.6 * u
+        self.put("H", [h])
+        self.kicks += [([h], 1.7, u), ([i for i in at if i != h], 1.7, "heat")]
+        self.log.append(("electron return", p[o].copy()))
+
+    # ---- radicals that meet
+    def meet(self, p):
+        """Pairs of labeled radicals close enough to bond. Their labels go, and the atoms are returned."""
+        got = []
+        k = [(i, n, at) for i, (n, at) in self.labels.items() if n in ("H", "OH", "C*")]
+        if len(k) < 2:
+            return got
+        x = np.array([p[at[0]] for _, _, at in k])
+        d = np.linalg.norm(self.sc.mic(x[:, None] - x[None]), axis=2)
+        gone = set()
+        for i, j in zip(*np.where(np.triu(d < 2.3, 1))):
+            a, b = k[i], k[j]
+            if a[0] in gone or b[0] in gone or self.now - max(self.born[a[0]], self.born[b[0]]) < MIN_AGE:
+                continue
+            c = CAPTURE.get(tuple(sorted((a[1], b[1]))))
+            if c and d[i, j] < c:
+                gone |= {a[0], b[0]}
+                del self.labels[a[0]], self.labels[b[0]]
+                for m, q in ((a, b), (b, a)):     # the H lands on its partner, so that the bond forms there
+                    if m[1] == "H":
+                        self.attach(p, m[2][0], q[2][0], q[2][1:], {"OH": 0.97, "H": 0.75, "C*": 1.09}[q[1]])
+                        break
+                got.append(a[2] + b[2])
+                self.log.append((f"{min(a[1], b[1])} + {max(a[1], b[1])}", p[a[2][0]].copy()))
+        return got
+
+    def abstract(self, p):
+        """OH + H-C -> H2O + C* when the hydrogen is within 1.9 A."""
+        sc, got = self.sc, []
+        if not sc.n_protein:
+            return got
+        for k, (n, at) in list(self.labels.items()):
+            if n != "OH":
+                continue
+            d = np.linalg.norm(sc.mic(p - p[at[0]]), axis=1)
+            for h in np.flatnonzero((d < 1.9) & (sc.Z == 1)):
+                if h in at:
+                    continue
+                c = int(np.where(sc.Z > 1, np.linalg.norm(sc.mic(p - p[h]), axis=1), 99).argmin())
+                if c < sc.n_protein and sc.Z[c] == 6 and not self.labeled[c]:
+                    del self.labels[k]
+                    p[h] = p[at[0]] + self.unit(sc.mic(p[h] - p[at[0]])) * 0.98
+                    cs = [c] + [j for j in self.h_on(p, c) if j != h]
+                    self.put("C*", cs)
+                    self.labeled[cs] = True
+                    self.log.append(("OH takes H from carbon", p[c].copy()))
+                    got.append(at + [int(h)])
+                    break
+        return got
+
+    def slow_h(self, p):
+        """Between losses every free H atom reaches the nearest radical. Returns (atoms, position) of the
+        molecules formed, whose heat belongs to the next round."""
+        out = []
+        while True:
+            hs = [(i, at[0]) for i, (n, at) in self.labels.items() if n == "H"]
+            if not hs:
+                return out
+            i, h = hs[int(self.rng.integers(len(hs)))]
+            rad = [(j, n, at) for j, (n, at) in self.labels.items() if j != i and n in ("H", "OH", "C*")]
+            if not rad:
+                return out
+            x = np.array([p[at[0]] for _, _, at in rad])
+            d = np.linalg.norm(self.sc.mic(x - p[h]), axis=1)
+            # a walker that starts at distance d from a trap of radius R hits it with probability R / d,
+            # otherwise it finds one of the others, again more likely a near one
+            k = int(d.argmin())
+            if len(d) > 1 and self.rng.random() > REACH / max(d[k], REACH):
+                w = 1 / np.maximum(d, REACH)
+                w[k] = 0
+                k = int(self.rng.choice(len(d), p=w / w.sum()))
+            j, n, at = rad[k]
+            c, b = at[0], {"H": 0.75, "OH": 0.97, "C*": 1.09}[n]
+            self.attach(p, h, c, at[1:], b)
+            del self.labels[i], self.labels[j]
+            out.append((at + [h], p[c].copy()))
+            self.log.append((f"slow H + {n}", p[c].copy()))
+
+    def proton_return(self, p):
+        """Ion pairs of the ground state (H3O+ and OH- without labels) made by hot water recombine between
+        losses: the proton hops along the shortest chain of hydrogen bonds. Returns (atoms, position)."""
+        sc, out = self.sc, []
+        self.scan(p)
+        ions = {"H3O": [], "OH": []}
+        for i in np.flatnonzero(sc.Z == 8):
+            n = self.names[self.ids[i]]
+            if n in ions and not self.labeled[i]:
+                ions[n].append(int(i))
+        if not ions["H3O"] or not ions["OH"]:
+            return out
+        from scipy.spatial import cKDTree
+        wat = np.concatenate([self.water_O, ions["H3O"], ions["OH"]]).astype(int)
+        x = np.mod(p[wat], sc.box)
+        pr = cKDTree(x, boxsize=sc.box).query_pairs(3.4, output_type="ndarray")
+        near = {int(i): [] for i in wat}
+        for i, j in pr:
+            near[int(wat[i])].append(int(wat[j]))
+            near[int(wat[j])].append(int(wat[i]))
+        minus = set(ions["OH"])
+        for a in ions["H3O"]:
+            prev, front = {a: None}, [a]
+            hit = None
+            while front and hit is None:
+                new = []
+                for i in front:
+                    hs = self.h_near(p, i)
+                    for j in near[i]:
+                        if j not in prev and len(hs) and np.linalg.norm(sc.mic(p[hs] - p[j]), axis=1).min() < 2.4:
+                            prev[j] = i
+                            if j in minus:
+                                hit = j
+                                break
+                            new.append(j)
+                    if hit is not None:
+                        break
+                front = new
+            if hit is None:
+                continue
+            path = [hit]
+            while prev[path[-1]] is not None:
+                path.append(prev[path[-1]])
+            path = path[::-1]
+            for i, j in zip(path[:-1], path[1:]):
+                hs = [int(h) for h in self.h_near(p, i)]
+                h = min(hs, key=lambda q: np.linalg.norm(sc.mic(p[q] - p[j])))
+                self.attach(p, h, j, [int(q) for q in self.h_near(p, j) if q != h], 0.98)
+            minus.discard(hit)
+            near = {i: [j for j in v if j not in (a, hit)] for i, v in near.items()}
+            at = [hit] + [int(h) for h in self.h_near(p, hit)]
+            out.append((at, p[hit].copy()))
+            self.log.append((f"proton return over {len(path) - 1} hops", p[hit].copy()))
+        return out
+
+    def attach(self, p, h, c, own, b):
+        """Put H atom h on atom c at distance b, near the direction it comes from, clear of everything."""
+        v = self.unit(self.sc.mic(p[h] - p[c]))
+        near = self.sc.mic(p - p[c])
+        r = np.linalg.norm(near, axis=1)
+        o = np.flatnonzero((r < 5) & (np.arange(len(p)) != h) & (np.arange(len(p)) != c))
+        u = np.vstack([v, self.unit_rows(v + self.rng.normal(size=(600, 3)) * np.linspace(0.1, 2.0, 600)[:, None])])
+        gap = np.linalg.norm(near[o][None] - b * u[:, None], axis=2)
+        mine = np.isin(o, own)
+        heavy = self.sc.Z[o] > 1
+        bad = np.maximum(1.5 - np.where(heavy | mine, 9, gap), 0).sum(1) + np.maximum(1.45 - np.where(mine & ~heavy, gap, 9), 0).sum(1) \
+            + np.maximum(1.6 - np.where(heavy & ~mine, gap, 9), 0).sum(1)
+        p[h] = p[c] + b * u[(3 * bad - u @ v).argmin()]
+
+    def unit_rows(self, v):
+        return v / np.linalg.norm(v, axis=1, keepdims=True)
+
+    def h_near(self, p, i):
+        d = np.linalg.norm(self.sc.mic(p - p[i]), axis=1)
+        return np.flatnonzero((d < 1.3) & (self.sc.Z == 1))
+
+
+# ---- what each channel does. Add one with @handler("name"): f(chemistry, p, x, channel, E) changes p in
+# place, sets labels, adds kicks, and returns ids of ions that wait for an electron (or nothing).
+HANDLERS = {}
+HOLE = {"1b1": 10.0, "3a1": 13.0, "1b2": 17.0, "2a1": 32.0, "K": 30.0}      # energy left as a hole, K after Auger decay
+
+
+def handler(*names):
+    def put(f):
+        HANDLERS.update(dict.fromkeys(names, f))
+        return f
+    return put
+
+
+@handler("heat")
+def heat(ch, p, x, channel, E):
+    """Heat-only baseline: all energy is motion of the atoms nearest to the site."""
+    ch.warm(p, x, E, ch.heat_atoms)
+
+
+@handler("none")
+def nothing(ch, p, x, channel, E):
+    """Control: the same rounds without energy."""
+
+
+@handler("1b1", "3a1", "1b2", "2a1", "K")
+def ionization(ch, p, x, channel, E):
+    if ch.in_protein(p, x):
+        B = min(HOLE[channel] - HOLE0, 7.0)
+        keys = list(ch.carboxyl)
+        if keys and ch.rng.random() < P_CARBOXYL:
+            d = [np.linalg.norm(ch.sc.mic(p[ch.carboxyl[k][1][0]] - x)) for k in keys]
+            if min(d) < 8 and ch.lose_co2(p, keys[int(np.argmin(d))], B + 1.0):
+                return []
+        ch.lose_h(p, x, 10.0 + B)
+        return []
+    o = ch.nearest_water(p, x)
+    if o is None:
+        return []
+    if channel in ("2a1", "K"):               # a second hole on a neighbor: 2a1 by intermolecular decay
+        extra = 10.0 if channel == "K" else 2.0
+        k1 = ch.ionize_water(p, o, PROTON_TRANSFER + extra / 2)
+        o2 = ch.nearest_water(p, p[o])
+        k2 = ch.ionize_water(p, o2, PROTON_TRANSFER + extra / 2) if o2 is not None else False
+        return [k for k in (k1, k2) if k]
+    k = ch.ionize_water(p, o, {"1b1": 0.0, "3a1": 3.0, "1b2": 7.0}[channel] + PROTON_TRANSFER)
+    return [k] if k else []
+
+
+@handler("A1B1", "B1A1", "RydA", "RydC", "Diff")
+def excitation(ch, p, x, channel, E):
+    r = ch.rng.random()
+    if ch.in_protein(p, x):
+        if r < 0.5:
+            ch.lose_h(p, x, E)
+        else:
+            ch.warm(p, x, E, 8)
+        return []
+    o = ch.nearest_water(p, x)
+    if o is None:
+        return []
+    if channel == "A1B1":
+        what = "split" if r < 0.65 else "relax"
+    elif channel == "B1A1":
+        what = "ion" if r < 0.50 else "split" if r < 0.7925 else "H2" if r < 0.825 else "relax"
+    else:
+        what = "ion" if r < 0.5 else "relax"
+    if what == "split":
+        ch.split_water(p, o, E)
+    elif what == "H2":
+        ch.molecular_h2(p, o, E)
+    elif what == "relax":
+        ch.used.add(o)
+        ch.kicks.append((ch.water_atoms(o), E, "heat"))
+        ch.log.append(("relaxation to heat", p[o].copy()))
+    else:
+        k = ch.ionize_water(p, o, max(E - HOLE0, 0) + PROTON_TRANSFER)
+        return [k] if k else []
+    return []
