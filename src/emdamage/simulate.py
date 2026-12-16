@@ -48,7 +48,7 @@ class BeamDamage:
         scene.md.set_bath()
         if settle:
             scene.md.run(scene.md.time + settle)
-        self.rec = Recorder(out, Z=scene.Z, box=scene.box, n_protein=scene.n_protein, model=scene.potential,
+        self.rec = Recorder(out, Z=scene.Z, box=scene.box, n_protein=scene.n_protein, model=scene.potential, dose_total=dose,
                             E=max([getattr(t, "energy", 0.0) for t in loss_types]), **self.loss)
         self.p0 = scene.pos()
         self.rec.add(self.p0, cold=self._cold(), dose=0.0, t=0.0, done=[], sites=[], unit=[], channel=[], charges=[], labels={}, co2=0)

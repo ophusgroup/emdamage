@@ -36,10 +36,17 @@ class Run:
         return d - self.box * np.round(d / self.box)
 
     def losses(self):
-        """Beam losses that happened, {medium: number}."""
+        """Beam losses behind the events of the run, {medium: number}. In heat-only and control runs this is a plain count.
+        An event run takes clusters of sites out of order, and distant ones may come much later than the loss they belong
+        to. If it is unfinished, the number is therefore the share of the work done times all losses of the run."""
+        f = self.file
+        kind = np.where(np.asarray(f["loss_kind"]) == "ice", "ice", "protein")
         done = sorted({i for x in self.rows for i in x["done"]})
-        kind = np.array(self.file["loss_kind"])[done] if done else []
-        return dict(Counter("ice" if k == "ice" else "protein" for k in kind))
+        single = {c[0] for x in self.rows for c in x.get("channel", [])} <= {"heat", "none"}
+        if single or len(done) == len(kind):
+            return dict(Counter(kind[done].tolist()))
+        total = float(f["dose_total"]) if "dose_total" in f.files else float(f["loss_dose"].max())
+        return {k: round(float(v * self.dose[-1] / total), 1) for k, v in Counter(kind.tolist()).items()}
 
     def moved(self):
         """Displacement of the water O atoms since the start, (round, atom, 3), without common drift."""

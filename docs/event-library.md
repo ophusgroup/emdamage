@@ -6,7 +6,7 @@ dose in e/Å². Read it with numpy.
 | key | shape | meaning |
 |---|---|---|
 | `events` | JSON text | list of N events, fields below |
-| `losses` | JSON text | beam losses behind these events, for example `{"ice": 75, "protein": 4}` |
+| `losses` | JSON text | beam losses behind these events, for example `{"ice": 75, "protein": 4}`. For an unfinished event run: share of the work done times all its losses |
 | `start` | N + 1 | event k owns rows `start[k]:start[k+1]` of the arrays below |
 | `Z` | M | atomic number |
 | `before`, `after` | M × 3 | positions relative to the first site of the event |
@@ -29,3 +29,6 @@ Fields of one event:
 
 One beam loss can give several events, because distant sites of secondary electrons and reactions between losses count separately. Use
 `losses` for rates.
+
+Dose counts finished work: the share of all clusters of sites that were simulated, times the dose of the whole run. Rounds take work out of
+order, so some losses with a lower planned dose may still wait, and others with a higher one may be done.

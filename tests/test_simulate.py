@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from emdamage import potentials
+from emdamage.analysis import Run
 from emdamage.chemistry import HANDLERS, handler
 from emdamage.events import CoreK, HeatOnly, LossType, Queue, Track, Valence, losses
 from emdamage.icebox import water_block
@@ -63,15 +64,18 @@ def test_queue_separates():
     assert n == 60
 
 
-def test_event_bookkeeping(tmp_path, table):
+def test_event_bookkeeping(tmp_path, table, monkeypatch):
     """Labels stay consistent with their atoms, every file entry belongs to a frame, and atoms are conserved."""
+    monkeypatch.setenv("EMDAMAGE_DATA", str(tmp_path))
+    (tmp_path / "runs").mkdir()
     sc = Scene(water(), "still", seed=1)
-    sim = BeamDamage(sc, [Valence(table)], 8.0, tmp_path / "x.npz", seed=2, dsep=9.0, settle=0).run(say=99)
-    r = np.load(tmp_path / "x.npz")
+    sim = BeamDamage(sc, [Valence(table)], 8.0, tmp_path / "runs" / "x.npz", seed=2, dsep=9.0, settle=0).run(say=99)
+    r = np.load(tmp_path / "runs" / "x.npz")
     rows = json.loads(str(r["rows"]))
     assert len(rows) == len(r["frames"]) and len(r["cold"]) == sim.round + 1 == len(r["cold_row"])
     assert abs(rows[-1]["dose"] - 8.0) < 1e-9
     assert sorted(i for x in rows if x["t"] == 1400 for i in x["done"]) == list(range(len(r["loss_E"])))
+    assert Run("x").losses() == {"ice": len(r["loss_E"])}
     log = {s for s, _ in sim.ch.log}
     assert "ionization" in log and "electron return" in log
     atoms = [i for _, at in sim.ch.labels.values() for i in at]
