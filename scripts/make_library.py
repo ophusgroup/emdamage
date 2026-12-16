@@ -80,5 +80,6 @@ np.savez_compressed(out, events=json.dumps(ev), losses=json.dumps(r.losses()), s
                     Z=np.concatenate(zz).astype(np.int8), before=np.concatenate(bb).astype(np.float32),
                     after=np.concatenate(aa).astype(np.float32), atom=np.concatenate(kk).astype(np.int32), moved=moved, radius=radius, still=r.still, run=a.run, box=r.box, dose=r.dose[-1])
 ice = [e["sum_sq_O"] for e in ev if e["medium"] == "ice"]
-print(out, len(ev), "events", dict(Counter(e["medium"] for e in ev)), "from losses", r.losses(), f"{out.stat().st_size / 1e6:.1f} MB; "
-      f"atoms listed per event {np.mean([e['n_moved'] for e in ev]):.0f}, summed squared motion of O per event in ice {np.mean(ice) if ice else 0:.0f} A^2")
+print(f"{out} {len(ev)} events {dict(Counter(e['medium'] for e in ev))} from losses {r.losses()}, {out.stat().st_size / 1e6:.1f} MB")
+print(f"atoms listed per event {np.mean([e['n_moved'] for e in ev]):.0f}, summed squared motion of O per event in ice {np.mean(ice) if ice else 0:.0f} A^2, "
+      f"sites per loss on average {per_loss:.2f}")
