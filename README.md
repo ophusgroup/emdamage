@@ -50,12 +50,13 @@ With one label for the whole box, the charge of an ion spreads over all molecule
 - **Missing:** about 20% of the energy of each loss (electrons too slow to excite water), surfaces and loss of ice, motion of the whole film, and
   charge built up over the illuminated area.
 
-First runs, one each, ice at 90 K:
+First runs, ice at 90 K. The event model's numbers are scaled to the average number of damaged sites per loss, because one short run draws too few
+large electron tracks. The range covers two runs (0.8 and 2 e/Å²).
 
 | | Event model | 30 eV of heat in one molecule | Measured |
 |---|---|---|---|
-| Water motion, Å² per e/Å², summed over axes | 0.98 | 1.05 | 1.11 |
-| Fading of the field at 3.7 Å, per e/Å² | 0.29 | 0.27 | 0.53 |
+| Fading of the field at 3.7 Å, per e/Å² | 0.44 to 0.47 | 0.27 | 0.53, from the ice ring |
+| Water motion, Å² per e/Å², summed over axes | 1.7 to 2.4 | 1.05 | 1.11, derived from the ring for a random walk |
 
-The mean square displacement agrees, but the ice ring fades only about half as fast as measured: in the model a few molecules jump far,
-instead of many moving a little.
+The ring is the direct measurement. In the models about 10% of the molecules hold half or more of the mean square displacement, so it is
+not a random walk with equal steps, and the two rows need not agree with each other.
