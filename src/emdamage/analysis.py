@@ -40,7 +40,13 @@ class Run:
         self.rows = json.loads(str(r["rows"]))
         self.Z, self.box, self.n_protein = r["Z"], r["box"], int(r["n_protein"])
         self.still = "cold" in r.files and len(r["cold"]) > 0
-        if self.still:
+        settled = [i for i, x in enumerate(self.rows) if x.get("settled")]
+        if settled:  # one relaxed frame per step of dose
+            self.k = [0] + settled
+            self.pos = r["frames"][self.k]
+            if self.still:
+                self.pos[0] = r["cold"][0]
+        elif self.still:
             self.k, self.pos = list(r["cold_row"]), r["cold"]
         else:
             n = len(self.rows)

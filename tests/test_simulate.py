@@ -256,6 +256,7 @@ def test_resume(tmp_path, monkeypatch):
     assert again.round == whole.round and not again.q.units
     a, b = Run("whole"), Run("parts")
     assert np.array_equal(a.dose, b.dose) and np.allclose(a.pos, b.pos)
+    assert len(a.dose) >= 4 and (np.diff(a.dose) > 0).all()
     assert sorted(i for x in b.rows for i in x["done"]) == list(range(len(b.file["loss_E"])))
 
 
