@@ -47,7 +47,7 @@ With one label for the whole box, the charge of an ion spreads over all molecule
 - **Calculated:** loss spectrum and mean free path from a dielectric model, electron tracks, motion after each event, images.
 - **Assumed:** 30% chance of CO2 loss when protein is ionized next to a carboxylate, 3% of electrons trapped, energy shared between products, all
   bond breaking in protein, capture distances of radicals, and the repulsion between free H atoms and water.
-- **Missing:** about 20% of the energy of each loss (electrons too slow to excite water), surfaces and loss of ice, motion of the whole film, and
+- **Missing:** recombination of trapped electrons and ions at later dose (they pile up forever now), about 20% of the energy of each loss (electrons too slow to excite water), surfaces and loss of ice, motion of the whole film, and
   charge built up over the illuminated area.
 
 First runs, ice at 90 K. The event model's numbers are scaled to the average number of damaged sites per loss, because one short run draws too few
