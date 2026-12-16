@@ -8,6 +8,7 @@ for `cool` fs, then let slow H atoms and ion pairs react before the next round.
 """
 from __future__ import annotations
 
+import copy
 import json
 import time
 from collections import Counter
@@ -23,10 +24,11 @@ from .units import ACC
 
 class BeamDamage:
     def __init__(self, scene: Scene, loss_types, dose, out, seed=0, hot=1100.0, cool=300.0, ion_fs=300.0, check=40.0, dsep=18.0,
-                 ahead=2.0, cold=400.0, heat_atoms=24, free_radius=None, settle=1000.0):
+                 ahead=2.0, cold=400.0, heat_atoms=24, free_radius=None, settle=1000.0, frame_step=None):
         """dose: e/A^2. out: path of the run file. Times in fs, lengths in A. cold: time of the extra relaxation at 0 K
         that gives positions without thermal motion (0 turns it off). free_radius: atoms farther than this from
-        every site stand still during a round (all move if None)."""
+        every site stand still during a round (all move if None). frame_step: save only one relaxed frame per this dose
+        (e/A^2), instead of three frames per round."""
         self.sc, self.md, self.dose, self.heat_atoms = scene, scene.md, dose, heat_atoms
         self.hot, self.cool, self.ion_fs, self.check, self.cold, self.free_radius = hot, cool, ion_fs, check, cold, free_radius
         self.rng = np.random.default_rng(seed)
@@ -44,7 +46,9 @@ class BeamDamage:
             self.n_site += len(tr.sites)
             for i, g in enumerate(self._clusters(tr.sites)):
                 self.q.add(d[j], [s[0] for s in g], dict(loss=k if i == 0 else -1, sites=g, stops=tr.stops))
+        self.frame_step, self.next_frame, self.redone = frame_step, frame_step, 0
         self.n_unit, self.late, self.round = len(self.q.units), [], 0
+        self.pending = []                  # losses since the last saved frame
         self.steps_E = []                  # (time, number, energy released per reaction or move) at each change of labels
         scene.md.set_bath()
         if settle:
@@ -121,9 +125,41 @@ class BeamDamage:
         return self.dose * (1 - len(self.q.units) / max(self.n_unit, 1))
 
     # ---- one round
+    KEEP = ("labels", "born", "electrons", "log", "carboxyl", "lost_co2", "next")
+
     def step(self):
-        sc, md, ch, rng = self.sc, self.md, self.ch, self.rng
+        """One round. If the motion blows up, go back and do it again with other random numbers and shorter time steps."""
         us = self.q.take()
+        p, v, late = self.sc.pos(), self.sc.vel(), self.late
+        was = {k: copy.deepcopy(getattr(self.ch, k)) for k in self.KEEP}
+        frames, seen, lim = len(self.rec.frames), list(self.pending), getattr(self.md, "lim", None)
+        gamma, T = self.md.gamma, self.md.T
+        for again in range(4):
+            try:
+                self._round(us)
+                break
+            except FloatingPointError:
+                if again == 3:
+                    raise
+                self.redone += 1
+                print(f"round {self.round + 1} blew up, once more", flush=True)
+                for k, x in was.items():
+                    setattr(self.ch, k, copy.deepcopy(x))
+                self.ch.kicks, self.late, self.pending = [], late, list(seen)
+                del self.rec.frames[frames:], self.rec.rows[frames:]
+                self.md.gamma, self.md.T = gamma, T
+                if lim:
+                    self.md.lim = (lim[0] / 2, lim[1] / 4, lim[2] / 2)
+                    self.md.s.p_loop = {}
+                self.md.set_bath()
+                self.md.set_free()
+                self._apply(p.copy(), v.copy())
+        if lim and self.md.lim != lim:
+            self.md.lim = lim
+            self.md.s.p_loop = {}
+
+    def _round(self, us):
+        sc, md, ch, rng = self.sc, self.md, self.ch, self.rng
         p, v = sc.pos(), sc.vel()
         ch.scan(p)
         late, self.late = self.late, []
@@ -133,6 +169,9 @@ class BeamDamage:
         unit = [i for i, u in enumerate(us) for _ in u[1]] + [len(us) + i for i in range(len(late))]
         chan = [(s[1], round(s[2], 1)) for u in us for s in u[2]["sites"]] + [("late heat", E) for _, _, E in late]
         ions, ch.now = [], md.time
+        if self.react and ch.electrons:
+            ch.release(p, sites)
+            ch.scan(p)
         for u in us:
             for x, name, E in u[2]["sites"]:
                 for k in ch.site(p, x, name, E):
@@ -148,6 +187,7 @@ class BeamDamage:
         gamma, md.gamma = md.gamma, 0.02
         t0, t, dose = md.time, 0.0, self.dose_done
         done = [u[2]["loss"] for u in us if u[2]["loss"] >= 0]
+        self.pending += done
 
         def snap(t, cold=None):
             q = sc.pos()
@@ -161,7 +201,8 @@ class BeamDamage:
                 t = self.ion_fs
             md.run(t0 + t)
             if marks and t >= marks[0]:
-                snap(t)
+                if not self.frame_step:
+                    snap(t)
                 marks.pop(0)
             p = sc.pos()
             if not back and t >= self.ion_fs:
@@ -183,11 +224,21 @@ class BeamDamage:
         if self.react:
             ch.follow(p)
             ch.claim(p)
-            self.late = [(at, c, 4.5) for at, c in ch.slow_h(p)] + [(at, c, 1.5) for at, c in ch.proton_return(p)]
+            near = ch.slow_pairs(p)
+            self.late = [(at, c, 0.6 if len(at) == 3 else 2.0) for at, c in near] + [(at, c, 4.5) for at, c in ch.slow_h(p)]
+            self.late += [(at, c, 1.5) for at, c in ch.proton_return(p)]
         if self.late:
             self._apply(p, sc.vel())
         md.set_free()
-        snap(self.hot + self.cool, self._cold())
+        if not self.frame_step:
+            snap(self.hot + self.cool, self._cold())
+        elif dose >= self.next_frame - 1e-9 or not self.q.units:
+            # one relaxed frame per step of dose: positions at 0 K, all losses since the last frame
+            q = self._cold() if self.cold else sc.pos()
+            self.rec.add(q, dose=dose, t=self.hot + self.cool, settled=True, done=self.pending, sites=[], unit=[], channel=[],
+                         charges=self.charges(q), labels=dict(Counter(n for n, _ in ch.labels.values())), co2=ch.lost_co2)
+            self.pending = []
+            self.next_frame = self.frame_step * (int(dose / self.frame_step + 1e-9) + 1)
         md.gamma = gamma
         self.round += 1
 

@@ -21,8 +21,11 @@ PROTON_TRANSFER = 1.0     # released by H2O+ + H2O -> H3O+ + OH
 BOND = 5.2                # O-H bond energy
 P_CARBOXYL = 0.3          # ionization of protein within 8 A of a carboxylate removes CO2 (assumed)
 REACH = 3.0                # A, distance at which a diffusing H atom reacts with a radical (assumed)
+REACH_H2 = 4.0             # A, OH takes an H from H2 this close between losses: OH + H2 -> H2O + H (assumed)
+REACH_OH = 3.2             # A between the oxygens of two OH that react between losses (assumed)
+REACH_TRAP = 6.0           # A, a new loss this close to a trapped electron or its ion sets the electron free (assumed)
 MIN_AGE = 60.0             # fs a new radical flies before it can bond, so that it can leave its partner
-CAPTURE = {("H", "OH"): 2.0, ("H", "H"): 1.6, ("OH", "OH"): 2.2, ("C*", "H"): 1.9, ("C*", "OH"): 2.0}
+CAPTURE = {("H", "OH"): 2.0, ("H", "H"): 1.6, ("OH", "OH"): 2.2, ("C*", "H"): 1.9, ("C*", "OH"): 2.0, ("C*", "C*"): 1.75}
 
 
 class Chemistry:
@@ -340,6 +343,61 @@ class Chemistry:
                     got.append(at + [int(h)])
                     break
         return got
+
+    def release(self, p, sites):
+        """Trapped electrons near a new loss, or whose ion is near one, go to the nearest H3O+. Without this, trapped charge
+        would grow with dose for ever."""
+        for e in list(self.electrons):
+            ions = [(k, at[0]) for k, (n, at) in self.labels.items() if n == "H3O+"]
+            if not ions:
+                return
+            d = np.linalg.norm(self.sc.mic(p[[i for _, i in ions]] - e), axis=1)
+            k, i = ions[int(d.argmin())]
+            near = min(np.linalg.norm(self.sc.mic(sites - e), axis=1).min(), np.linalg.norm(self.sc.mic(sites - p[i]), axis=1).min())
+            if near < REACH_TRAP:
+                self.electrons = [x for x in self.electrons if x is not e]
+                self.recombine(p, k)
+                self.log[-1] = ("trapped electron returns", p[i].copy())
+
+    def slow_pairs(self, p):
+        """Reactions between losses of radicals that sit next to each other: OH + H2 -> H2O + H, whose H atom then goes on in
+        slow_h, and OH + OH -> H2O2. Returns (atoms, position) of the products. They keep the radicals from piling up."""
+        self.scan(p)
+        out, nm = [], self.names[self.ids]
+        h2 = [int(i) for i in np.flatnonzero((nm == "H2") & ~self.labeled)]
+        for k, (n, at) in list(self.labels.items()):
+            if n != "OH" or not h2:
+                continue
+            d = np.linalg.norm(self.sc.mic(p[h2] - p[at[0]]), axis=1)
+            if d.min() > REACH_H2:
+                continue
+            a = h2[int(d.argmin())]
+            b = next(int(j) for j in self.atoms_of(self.ids[a]) if j != a)
+            h2 = [i for i in h2 if i not in (a, b)]
+            del self.labels[k]
+            self.attach(p, a, at[0], at[1:], 0.97)
+            self.put("H", [b])
+            out.append((at + [a], p[at[0]].copy()))
+            self.log.append(("OH + H2", p[at[0]].copy()))
+        oh = [(k, at) for k, (n, at) in self.labels.items() if n == "OH"]
+        if len(oh) > 1:
+            x = p[[at[0] for _, at in oh]]
+            d = np.linalg.norm(self.sc.mic(x[:, None] - x[None]), axis=2) + 99 * np.eye(len(oh))
+            gone = set()
+            for i, j in zip(*np.unravel_index(np.argsort(d, axis=None), d.shape)):
+                if d[i, j] > REACH_OH:
+                    break
+                if i < j and not {i, j} & gone:
+                    gone |= {i, j}
+                    (ka, a), (kb, b) = oh[i], oh[j]
+                    u = self.sc.mic(p[b[0]] - p[a[0]])
+                    step = 0.5 * (np.linalg.norm(u) - 1.46) * self.unit(u)      # both oxygens move to the O-O bond length
+                    p[a] += step
+                    p[b] -= step
+                    del self.labels[ka], self.labels[kb]
+                    out.append((a + b, p[a[0]].copy()))
+                    self.log.append(("slow OH + OH", p[a[0]].copy()))
+        return out
 
     def slow_h(self, p):
         """Between losses every free H atom reaches the nearest radical. Returns (atoms, position) of the

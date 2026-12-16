@@ -24,13 +24,16 @@ ap.add_argument("--cold", type=float, default=400.0, help="fs of relaxation at 0
 ap.add_argument("--dsep", type=float, default=18.0)
 ap.add_argument("--ahead", type=float, default=2.0, help="e/A^2 of coming losses that a round may draw from")
 ap.add_argument("--free_radius", type=float, help="atoms farther than this (A) from every site stand still")
+ap.add_argument("--check", type=float, default=40.0, help="fs between searches for radicals that meet")
+ap.add_argument("--frame_step", type=float, help="e/A^2: save one relaxed frame per step instead of three per round")
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--max_rounds", type=int)
 ap.add_argument("--out", required=True)
 a = ap.parse_args()
 (data_root() / "runs").mkdir(parents=True, exist_ok=True)
 sim = BeamDamage(Scene(a.box, a.potential, T=a.T, seed=a.seed), losses(a.model, a.E), a.dose, data_root() / "runs" / f"{a.out}.npz", seed=a.seed,
-                 hot=a.hot, cool=a.cool, cold=a.cold, dsep=a.dsep, ahead=a.ahead, heat_atoms=a.natoms, free_radius=a.free_radius)
+                 hot=a.hot, cool=a.cool, cold=a.cold, dsep=a.dsep, ahead=a.ahead, heat_atoms=a.natoms, free_radius=a.free_radius,
+                 check=a.check, frame_step=a.frame_step)
 print(f"{len(sim.sc.Z)} atoms, {len(sim.loss['loss_E'])} losses to {a.dose} e/A^2 ({(sim.loss['loss_kind'] != 'ice').sum()} in protein), {sim.n_site} sites, "
       f"{sim.n_unit} units of work", flush=True)
 sim.run(a.max_rounds)
