@@ -11,7 +11,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 # bond cutoffs (A): H-H, X-H, heavy-heavy
-CUT = {"HH": 1.0, "XH": 1.30, "XX": 1.75, "SX": 2.2}
+CUT = {"HH": 1.0, "XH": 1.30, "SH": 1.65, "XX": 1.75, "SX": 2.2}
 SYM = {1: "H", 6: "C", 7: "N", 8: "O", 16: "S"}
 
 
@@ -50,7 +50,7 @@ def bonds(pos: NDArray, Z: NDArray, box: NDArray) -> NDArray:
     q, rq = pr[x], r[x]
     h = np.where(Z[q[:, 0]] == 1, q[:, 0], q[:, 1])
     o = np.where(Z[q[:, 0]] == 1, q[:, 1], q[:, 0])
-    k = rq < CUT["XH"]
+    k = rq < np.where(Z[o] == 16, CUT["SH"], CUT["XH"])
     h, o, rq = h[k], o[k], rq[k]
     order = np.lexsort((rq, h))
     h, o = h[order], o[order]

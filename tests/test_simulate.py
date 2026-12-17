@@ -369,3 +369,8 @@ def test_pairs_from_cells():
         assert r.max() < 10.0
         found.append(np.sort((i * len(x) + j).numpy()))
     assert np.array_equal(*found)
+
+
+def test_thiol_keeps_its_hydrogen():
+    x = np.array([[0.0, 0, 0], [1.34, 0, 0], [-0.6, 1.7, 0], [6.0, 0, 0]]) + 5.0
+    assert census(x, np.array([16, 1, 6, 1]), np.array([20.0] * 3)) == {"C1S1H1": 1, "H": 1}
