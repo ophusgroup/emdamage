@@ -199,7 +199,7 @@ class Step:
     potential, protein : NDArray
         Projected potential of all atoms and of the protein, V A.
     image : NDArray
-        Noise-free image of the whole field, relative to the incident beam.
+        Noise-free image of the whole field, relative to the incident beam, if needed.
     count : Counter
         Number of molecules of each kind.
     pieces, cut : int
@@ -216,14 +216,15 @@ class Step:
     cut: int
 
 
-def _start(run, defocus, ice, charges):
+def _start(run, defocus, ice, charges, size=PANEL, images=True):
     """Load the run and the ice in a worker process."""
     import torch
 
     from .imaging import Optics, WideField
 
-    global RUN, FRAMES, ROWS, SHIFT, FIELD, CHARGES
+    global RUN, FRAMES, ROWS, SHIFT, FIELD, CHARGES, SIZE, IMAGES
     torch.set_num_threads(1)
+    SIZE, IMAGES = size, images
     f = np.load(data_root() / "runs" / f"{run}.npz", allow_pickle=True)
     RUN = {k: f[k] for k in f.files if k not in ("frames", "cold")}
     FRAMES, ROWS, CHARGES = f["frames"], json.loads(str(RUN["rows"])), charges
@@ -261,7 +262,7 @@ def _step(k):
     q = np.array(ROWS[k].get("charges") or np.zeros((0, 4)), float).reshape(-1, 4)
     q[:, :3] = np.mod(q[:, :3] + SHIFT, box)
     count["e-"] = int((q[:, 3] < 0).sum())
-    view = dict(width=PANEL, height=PANEL, scale=PANEL / box[0], center=box / 2)
+    view = dict(width=SIZE, height=SIZE, scale=SIZE / box[0], center=box / 2)
     cell = spheres(w, radius, color, glow=glow, **view)
     small = np.where(solute, radius, 0.75 * radius)[few]
     bare = spheres(w[few], small, color[few], glow=np.where(solute, 0.0, 0.35)[few], **view)
@@ -272,14 +273,57 @@ def _step(k):
         bare,
         FIELD.im.projected(*every).astype(np.float32),
         FIELD.im.projected(w[solute] + at, Z[solute], smooth=True).astype(np.float32),
-        FIELD.image(w, Z, q if CHARGES else None),
+        FIELD.image(w, Z, q if CHARGES else None) if IMAGES else None,
         count,
         int((heavy >= CHAIN).sum()),
         int(n - chain[:n].sum()),
     )
 
 
-class DamageMovie:
+def relaxed(rows: list[dict], max_dose: float | None = None) -> list[int]:
+    """Indices of the frames to show: the start, and the structures that had time to relax."""
+    return [
+        k
+        for k, x in enumerate(rows)
+        if (k == 0 or x.get("settled") or x["t"] > 1000)
+        and (max_dose is None or x["dose"] <= max_dose)
+    ]
+
+
+class Film:
+    """Base class of the movies, with the attributes `k`, `dose`, `width`, and `height`."""
+
+    def draw(self, i: int) -> NDArray:
+        """Image of the movie at step `i`, (height, width, 3), uint8."""
+        raise NotImplementedError
+
+    def save(self, path: str | Path, fps: int = 24, hold: int = 5) -> None:
+        """
+        Write the movie.
+
+        The first frame is held for half a second and the last one for a second.
+
+        Parameters
+        ----------
+        path : str or Path
+            MP4 file to write.
+        fps : int, default 24
+            Frames per second.
+        hold : int, default 5
+            Number of frames per step of dose.
+        """
+        m = Movie(path, self.width, self.height, fps=fps, crf=16)
+        n = len(self.k)
+        for i in range(n):
+            m.add(self.draw(i), max(hold, fps // 2 if i == 0 else fps if i == n - 1 else 0))
+        m.close()
+
+    def save_still(self, path: str | Path, dose: float) -> None:
+        """Write one PNG image at the step closest to a dose in e/A^2."""
+        Image.fromarray(self.draw(int(abs(self.dose - dose).argmin()))).save(path)
+
+
+class DamageMovie(Film):
     """
     Movie of a beam run with eight panels and the energy-loss spectrum.
 
@@ -330,12 +374,7 @@ class DamageMovie:
         f = np.load(data_root() / "runs" / f"{run}.npz", allow_pickle=True)
         self.run = {k: f[k] for k in f.files if k not in ("frames", "cold")}
         self.rows, self.box = json.loads(str(self.run["rows"])), self.run["box"]
-        self.k = [
-            k
-            for k, x in enumerate(self.rows)
-            if (k == 0 or x.get("settled") or x["t"] > 1000)
-            and (max_dose is None or x["dose"] <= max_dose)
-        ]
+        self.k = relaxed(self.rows, max_dose)
         self.dose = np.array([self.rows[k]["dose"] for k in self.k])
         self.res, self.title, self.defocus, self.seed = res, title, defocus_A, seed
         self.args = (run, defocus_A, ice, charges)
@@ -435,24 +474,89 @@ class DamageMovie:
             words.append((W - GAP, 84, f"{t}{s.cut} atoms cut off", 22, GRAY, "rs", False))
         return text(out, words)
 
-    def save(self, path: str | Path, fps: int = 24, hold: int = 5) -> None:
-        """
-        Write the movie.
 
-        Parameters
-        ----------
-        path : str or Path
-            MP4 file to write.
-        fps : int, default 24
-            Frames per second.
-        hold : int, default 5
-            Number of frames per step of dose.
-        """
-        m = Movie(path, self.width, self.height, fps=fps, crf=16)
-        for i in range(len(self.k)):
-            m.add(self.draw(i), fps if i == 0 else 2 * fps if i == len(self.k) - 1 else hold)
-        m.close()
+class CloseUp(Film):
+    """
+    Movie with two large panels, which makes the motion of the protein easy to see.
 
-    def save_still(self, path: str | Path, dose: float) -> None:
-        """Write one PNG image at the step closest to a dose in e/A^2."""
-        Image.fromarray(self.draw(int(abs(self.dose - dose).argmin()))).save(path)
+    The left panel shows the protein and the damage products without the ice. The right panel
+    shows the projected potential of the protein.
+
+    Parameters
+    ----------
+    run : str
+        Name of a file in the folder runs.
+    res : float, default 4.0
+        The potential is filtered to half amplitude at this resolution, A.
+    ice : str, default "ice_50_s0"
+        Box of pure ice, needed only for the grid of the potential.
+    title : str
+        Title of the movie.
+    max_dose : float, optional
+        Last dose to show, e/A^2.
+
+    Example
+    -------
+    >>> movie = CloseUp("my_run", title="Ubiquitin in ice")
+    >>> movie.compute()
+    >>> movie.save("my_run_close.mp4", fps=20, hold=1)
+    """
+
+    SIZE, SIDE, HEAD = 900, 40, 140  # pixels
+
+    def __init__(
+        self,
+        run: str,
+        res: float = 4.0,
+        ice: str = "ice_50_s0",
+        title: str = "",
+        max_dose: float | None = None,
+    ):
+        f = np.load(data_root() / "runs" / f"{run}.npz", allow_pickle=True)
+        rows, self.box = json.loads(str(f["rows"])), f["box"]
+        self.k = relaxed(rows, max_dose)
+        self.dose = np.array([rows[k]["dose"] for k in self.k])
+        self.res, self.title = res, title
+        self.args = (run, 20000.0, ice, False, self.SIZE, False)
+        self.width, self.height = 1920, 1080
+
+    def compute(self, workers: int = 8) -> None:
+        """Draw the atoms and calculate the potentials, with several processes."""
+        from .imaging import WideField
+
+        with ProcessPoolExecutor(workers, initializer=_start, initargs=self.args) as ex:
+            self.steps = list(ex.map(_step, self.k))
+        ice = np.load(data_root() / "boxes" / f"{self.args[2]}.npz")
+        wf = WideField(self.box, ice)
+        self.potential = [wf.low_pass(s.protein, self.res)[wf.crop] for s in self.steps]
+        self.top = max(float(np.percentile(self.potential[0], 99.9)), 1e-6)
+
+    def draw(self, i: int) -> NDArray:
+        """Image of the movie at step `i`, (height, width, 3), uint8."""
+        s, size, side, head = self.steps[i], self.SIZE, self.SIDE, self.HEAD
+        out = np.full((self.height, self.width, 3), 255, np.uint8)
+        right, bar = self.width - side - size, int(10 * size / self.box[0])
+        words = [
+            (side, 62, f"{self.dose[i]:.0f} e/Å²", 60, RED, "ls", True),
+            (side + 320, 58, self.title, 38, INK, "ls", True),
+        ]
+        for x, im, name in (
+            (side, s.bare, "Protein and damage products, ice hidden"),
+            (
+                right,
+                to_gray(self.potential[i], 0, self.top, size),
+                f"Projected potential of the protein, filtered to {self.res:g} Å",
+            ),
+        ):
+            out[head : head + size, x : x + size] = im
+            xb, yb = x + size - 24, head + size - 24
+            out[yb - 44 : yb + 8, xb - bar - 10 : xb + 10] = 255
+            out[yb - 8 : yb, xb - bar : xb] = INK
+            words.append((xb - bar // 2, yb - 16, "1 nm", 24, INK, "ms", True))
+            words.append((x, head - 14, name, 28, INK, "ls", True))
+        shown = [x for x in SPECIES if x[0] in ("OH", "H2", "H2O2", "CO2")]
+        for j, (key, name, c) in enumerate(reversed(shown)):
+            rgb = tuple(int(230 * v) for v in c)
+            x = self.width - side - 170 * j
+            words.append((x, 58, f"{s.count[key]} {name}", 32, rgb, "rs", True))
+        return text(out, words)

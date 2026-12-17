@@ -44,7 +44,10 @@ uv run scripts/make_ice.py --L 50
 uv run --extra so3lr scripts/make_cell.py --protein ubiquitin --ice ice_50_s0 --L 66 66 66 --out ubq_66
 uv run --extra so3lr scripts/run_beam.py --box ubq_66 --dose 20 --frame_step 1 --out ubq_20
 uv run scripts/make_movie.py ubq_20 --title "Ubiquitin in ice"
+uv run scripts/make_movie.py ubq_20 --title "Ubiquitin in ice" --close_up --fps 20 --hold 1
 ```
+
+The second movie shows the protein in two large panels at a higher speed, which makes the motion easier to see.
 
 A run can be stopped at any time and continued by adding `--resume`. Each script prints its options with `--help`.
 
