@@ -6,6 +6,7 @@ electrostatic interaction is the damped shifted force of Fennell and Gezelter (2
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import numpy as np
@@ -47,6 +48,43 @@ def pairs_bruteforce(
     return torch.cat(ii), torch.cat(jj), torch.cat(ss)
 
 
+def pairs_cells(
+    pos: torch.Tensor, box: torch.Tensor, cutoff: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The same pairs as `pairs_bruteforce`, found with a grid of cells at least `cutoff` wide.
+
+    The cost grows with the number of atoms. Boxes with less than three cells along an axis use the
+    other function.
+    """
+    m = torch.floor(box / cutoff).long()
+    if int(m.min()) < 3:
+        return pairs_bruteforce(pos, box, cutoff)
+    n = pos.shape[0]
+    x = torch.remainder(pos / box, 1.0)
+    c = torch.minimum((x * m).long(), m - 1)
+    flat = (c[:, 0] * m[1] + c[:, 1]) * m[2] + c[:, 2]
+    count = torch.bincount(flat, minlength=int(m.prod()))
+    order = torch.argsort(flat)
+    start = torch.cumsum(count, 0) - count
+    slot = torch.arange(n, device=pos.device) - start[flat[order]]
+    table = torch.full((len(count), int(count.max())), -1, device=pos.device)
+    table[flat[order], slot] = order  # atoms of each cell, filled up with -1
+    cell = torch.arange(len(count), device=pos.device)
+    grid = torch.stack([cell // (m[1] * m[2]), cell // m[2] % m[1], cell % m[2]], 1)
+    out = []
+    for shift in itertools.product((-1, 0, 1), repeat=3):
+        q = torch.remainder(grid + torch.tensor(shift, device=pos.device), m)
+        a = table[:, :, None]
+        b = table[(q[:, 0] * m[1] + q[:, 1]) * m[2] + q[:, 2]][:, None, :]
+        d = pos[b] - pos[a]
+        d = d - box * torch.round(d / box)
+        near = ((d * d).sum(-1) < cutoff**2) & (a >= 0) & (b >= 0) & (a != b)
+        k, u, v = torch.nonzero(near, as_tuple=True)
+        out.append(torch.stack([a[k, u, 0], b[k, 0, v]]))
+    i, j = torch.cat(out, 1)
+    return i, j, -torch.round((pos[j] - pos[i]) / box)
+
+
 class SPCFw:
     """Energy and forces of SPC/Fw water, for atoms ordered O, H, H per molecule.
 
@@ -76,7 +114,7 @@ class SPCFw:
     def _pairs(self, pos):
         """Update the neighbor list if an atom moved more than half of the skin."""
         if self.ref is None or ((pos - self.ref).norm(dim=1).max() > 0.5 * self.skin):
-            i, j, S = pairs_bruteforce(
+            i, j, S = pairs_cells(
                 pos, self.box, min(self.cut + self.skin, 0.5 * float(self.box.min()))
             )
             k = (i < j) & (i // 3 != j // 3)

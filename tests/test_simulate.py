@@ -4,13 +4,15 @@ import json
 
 import numpy as np
 import pytest
+import torch
 
 from emdamage import potentials
-from emdamage.analysis import Run
+from emdamage.analysis import Run, fade_rate
 from emdamage.chemistry import HANDLERS, Chemistry, handler
 from emdamage.events import CoreK, HeatOnly, KnockOn, LossType, Queue, Track, Valence, losses
 from emdamage.icebox import protons_on_network, water_block
 from emdamage.potentials.base import Verlet
+from emdamage.potentials.spcfw import pairs_bruteforce, pairs_cells
 from emdamage.scene import Scene
 from emdamage.simulate import BeamDamage
 from emdamage.species import census
@@ -322,3 +324,48 @@ def test_repair_drops_wrong_labels():
     ch.put("H3O+", [3, 4, 5])  # one H is missing
     ch.put("H", [1])  # belongs to the OH
     assert ch.repair() == 2 and list(ch.labels) == [good]
+
+
+def test_nearest_atoms():
+    """The local search finds the same atoms as a search over the whole box."""
+    sc = Scene(water(), "still")
+    ch, p = Chemistry(sc, np.random.default_rng(0)), sc.pos()
+    ch.scan(p)
+    for x in np.random.default_rng(1).random((20, 3)) * sc.box:
+        d = np.linalg.norm(sc.mic(p - x), axis=1)
+        for among in (sc.Z > 1, np.ones(len(p), bool)):
+            c = np.flatnonzero(among)
+            assert (ch.nearest(p, x, among, 30, r=2.0) == c[np.argsort(d[c])[:30]]).all()
+
+
+def test_proton_return():
+    """H3O+ and OH- at the two ends of a chain of five molecules become water."""
+    x = 2.75 * np.arange(5)[:, None] * [1.0, 0, 0]
+    h = np.concatenate([x[:4] + [0.98, 0, 0], x + [-0.3, 0.9, 0], x[:1] + [-0.3, -0.5, 0.8]])
+    box = dict(pos=np.r_[x, h] + 3.0, Z=np.r_[[8] * 5, [1] * len(h)], box=np.array([20.0] * 3))
+    sc = Scene(box, "still")
+    ch, p = Chemistry(sc, np.random.default_rng(0)), sc.pos()
+    ch.scan(p)
+    assert sorted(ch.names) == ["H2O", "H2O", "H2O", "H3O", "OH"]
+    assert len(ch.proton_return(p)) == 1 and ch.log[-1][0] == "proton return over 4 hops"
+    ch.scan(p)
+    assert set(ch.names) == {"H2O"}
+
+
+def test_fade_rate_leaves_out_noise():
+    d = np.arange(101.0)
+    kept = 0.9 * np.exp(-0.3 * d) + 0.02 * np.sin(d)
+    assert abs(fade_rate(d, kept) - 0.3) < 0.03
+
+
+def test_pairs_from_cells():
+    rng = np.random.default_rng(3)
+    L = np.array([31.0, 35.0, 44.0])
+    x, box = torch.tensor(rng.normal(size=(3000, 3)) * 20), torch.tensor(L)
+    found = []
+    for f in (pairs_bruteforce, pairs_cells):
+        i, j, shift = f(x, box, 10.0)
+        r = (x[j] - x[i] + shift * box).norm(dim=1)
+        assert r.max() < 10.0
+        found.append(np.sort((i * len(x) + j).numpy()))
+    assert np.array_equal(*found)

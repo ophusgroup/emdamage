@@ -134,13 +134,15 @@ def correlation(u: NDArray, d: float, n: int = 600) -> NDArray:
     )
 
 
-def fade_rate(dose: NDArray, kept: NDArray) -> float:
+def fade_rate(dose: NDArray, kept: NDArray, floor: float = 0.2) -> float:
     """Rate of an exponential decay with dose, per e/A^2.
 
     The start value is a free parameter of the fit, so that thermal motion does not count as
-    damage.
+    damage. We fit only up to the dose where less than `floor` is left, since the rest is noise.
     """
-    return -np.polyfit(dose[1:], np.log(np.clip(kept[1:], 0.02, None)), 1)[0]
+    low = np.flatnonzero(kept[1:] < floor)
+    n = max(low[0] if len(low) else len(kept), 3) + 1
+    return -np.polyfit(dose[1:n], np.log(np.clip(kept[1:n], 0.02, None)), 1)[0]
 
 
 def superpose(x: NDArray, ref: NDArray) -> NDArray:

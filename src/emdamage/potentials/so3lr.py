@@ -29,6 +29,8 @@ from ..units import ACC, KB, MASS, data_root  # noqa: E402
 
 NROW, NSEG = 32, 16384
 NH = 48  # length of the list of free H atoms. It doubles when more of them are present
+NEAR_H = 256  # atoms in the neighbor list of one free H atom. A sphere of 6 A holds about 90
+SKIN_H = 1.0  # A, the neighbor lists reach this far beyond the cutoff
 ELEMENTS = (1, 6, 7, 8, 16)
 # name: ({Z: count}, charge, unpaired electrons). At most 16 rows in all, the limit of the engine's tables.
 FRAGMENTS = {
@@ -328,7 +330,7 @@ class Dynamics:
         self.key = jax.random.PRNGKey(seed)
         self.f = self.vl = None
         self.e, self.time, self.steps = 0.0, 0.0, 0
-        self.p_h = jax.jit(self._h_atoms)
+        self.p_h, self.p_near = jax.jit(self._h_atoms), jax.jit(self._h_neighbors)
         self.hx = (jnp.full(NH, -1, jnp.int32), jnp.full(n, 2, jnp.int32))
 
     def set_labels(self, labels: list[tuple[str, list[int]]]) -> None:
@@ -339,7 +341,7 @@ class Dynamics:
         """
         self.s.set_labels(labels)
         h = [at[0] for n, at in labels if n == "H"]
-        size = NH
+        size = len(self.hx[0])  # grows as needed and never shrinks, since each size is compiled
         while size < len(h):
             size *= 2
         cls = np.where(self.s.Z == 1, 1, 0)
@@ -372,7 +374,25 @@ class Dynamics:
         ]
         self.vel = self.vel * self.free
 
-    def _h_atoms(self, R, hx):
+    def _h_neighbors(self, R, hx):
+        """Atoms within the cutoff plus SKIN_H of every free H atom, filled up with -1, (NH, NEAR_H)."""
+        if self.s.h_corr is None:
+            return jnp.zeros((1, 1), jnp.int32)
+        idx, cls = hx
+        L = self.s.eng.box.astype(jnp.float32)
+        R = jnp.mod(R, self.s.eng.box).astype(jnp.float32)
+        reach = (self.s.h_corr["rc"] + SKIN_H) ** 2
+
+        def search(i):
+            d = R - R[i]
+            d = d - L * jnp.round(d / L)
+            on = (cls < 2) & ((d * d).sum(-1) < reach)
+            return jnp.nonzero(on, size=NEAR_H, fill_value=-1)[0].astype(jnp.int32)
+
+        none = jnp.full(NEAR_H, -1, jnp.int32)
+        return jax.lax.map(lambda i: jax.lax.cond(i >= 0, search, lambda _: none, i), idx)
+
+    def _h_atoms(self, R, hx, near):
         """Energy and forces of the correction between free H atoms and atoms without a label."""
         c = self.s.h_corr
         if c is None:
@@ -380,30 +400,26 @@ class Dynamics:
         idx, cls = hx
         L = self.s.eng.box.astype(jnp.float32)
         R = jnp.mod(R, self.s.eng.box).astype(jnp.float32)
-        co = jnp.where(cls[:, None] == 0, c["cO"], c["cH"])
+        co = jnp.where(cls[near][..., None] == 0, c["cO"], c["cH"])
 
-        def phi(r2):  # energy of one H atom with every atom inside the cutoff
-            r = jnp.sqrt(r2)[:, None]
+        def phi(r2):  # energy of every pair
+            r = jnp.sqrt(r2)[..., None]
             b = jnp.exp(-0.5 * ((jnp.maximum(r, 0.8) - c["cen"]) / c["wid"]) ** 2)
             return (b * co).sum(-1) * (1 - r2 / c["rc"] ** 2) ** 2
 
-        def add(carry, i):
-            e, f = carry
-            d = R - R[jnp.maximum(i, 0)]
-            d = d - L * jnp.round(d / L)
-            r2 = (d * d).sum(-1)
-            on = (i >= 0) & (cls < 2) & (r2 < c["rc"] ** 2)
-            r2 = jnp.where(on, r2, 1.0)
-            v, dv = jax.jvp(phi, (r2,), (jnp.ones_like(r2),))
-            g = jnp.where(on, -2 * dv, 0.0)[:, None] * d
-            return (e + jnp.where(on, v, 0.0).sum(), f.at[i].add(-g.sum(0)) + g), None
+        d = R[near] - R[idx][:, None]
+        d = d - L * jnp.round(d / L)
+        r2 = (d * d).sum(-1)
+        on = (idx[:, None] >= 0) & (near >= 0) & (r2 < c["rc"] ** 2)
+        r2 = jnp.where(on, r2, 1.0)
+        e, de = jax.jvp(phi, (r2,), (jnp.ones_like(r2),))
+        g = jnp.where(on, -2 * de, 0.0)[..., None] * d
+        f = jnp.zeros_like(R).at[near.ravel()].add(g.reshape(-1, 3)).at[idx].add(-g.sum(1))
+        return jnp.where(on, e, 0.0).sum(), f
 
-        zero = jnp.zeros((), jnp.float32), jnp.zeros_like(R)
-        return jax.lax.scan(add, zero, idx)[0]
-
-    def _force(self, R, lab, vl, hx):
+    def _force(self, R, lab, vl, hx, near):
         e, f, o, vl = self._engine_force(R, lab, vl)
-        e1, f1 = self._h_atoms(R, hx)
+        e1, f1 = self._h_atoms(R, hx, near)
         return e + e1, f + f1, o, vl
 
     def _engine_force(self, R, lab, vl):
@@ -426,7 +442,7 @@ class Dynamics:
         m = self.mass
         dt_max, dt_min, dx_max = self.lim
 
-        def step(c, hx, lab, free, bath, T, gamma, t_stop):
+        def step(c, hl, hx, lab, free, bath, T, gamma, t_stop):
             R, V, F, t, e, vl, key, over = c
             v = jnp.sqrt((V * V).sum(1))
             a = jnp.sqrt((F * F).sum(1)) / m[:, 0] * ACC * free[:, 0]
@@ -438,7 +454,12 @@ class Dynamics:
             )
             V1 = V + 0.5 * dt * ACC * F / m * free
             R1 = R + (dt * V1).astype(jnp.float64)
-            e1, F1, o, vl1 = self._force(R1, lab, vl, hx)
+            near, R0 = hl
+            far = ((R1 - R0) ** 2).sum(1).max() > (SKIN_H / 2) ** 2
+            near, R0 = jax.lax.cond(
+                far, lambda: (self._h_neighbors(R1, hx), R1), lambda: (near, R0)
+            )
+            e1, F1, o, vl1 = self._force(R1, lab, vl, hx, near)
             F1 = F1.astype(jnp.float32)
             V1 = V1 + 0.5 * dt * ACC * F1 / m * free
             key, sub = jax.random.split(key)
@@ -452,15 +473,21 @@ class Dynamics:
             pick = lambda x, y: jax.tree.map(lambda p, q: jnp.where(bad, p, q), x, y)  # noqa: E731
             R, V, F = pick(R, R1), pick(V, V1), pick(F, F1)
             t, e = jnp.where(bad, t, t + dt), jnp.where(bad, e, e1)
-            return (R, V, F, t, e, vl1, key, jnp.where(go, o, over)), dt
+            return (R, V, F, t, e, vl1, key, jnp.where(go, o, over)), (near, R0)
 
         def loop(c, hx, lab, free, bath, T, gamma, t_stop):
             go = lambda s: (s[1] < k) & (s[0][3] < t_stop) & (s[0][7] == 0)  # noqa: E731
-            return jax.lax.while_loop(
+
+            def body(s):
+                c, hl = step(s[0], s[2], hx, lab, free, bath, T, gamma, t_stop)
+                return c, s[1] + 1, hl
+
+            c, n, _ = jax.lax.while_loop(
                 go,
-                lambda s: (step(s[0], hx, lab, free, bath, T, gamma, t_stop)[0], s[1] + 1),
-                (c, 0),
+                body,
+                (c, 0, (self._h_neighbors(c[0], hx), c[0])),
             )
+            return c, n
 
         s.p_loop[k] = jax.jit(loop)
         return s.p_loop[k]
@@ -477,7 +504,7 @@ class Dynamics:
                 e, f, o, _ = s.p_one(R, s.eng.box, s.lab)
                 self.vl = s.p_init(R, s.eng.box, s.lab) if s.use_skin else None
             if not s.eng._recover(R, int(o)):
-                e1, f1 = self.p_h(self.pos, self.hx)
+                e1, f1 = self.p_h(self.pos, self.hx, self.p_near(self.pos, self.hx))
                 self.e, self.f = e + e1, (f + f1).astype(jnp.float32)
                 return
         raise RuntimeError("tables keep overflowing")

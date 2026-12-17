@@ -49,6 +49,8 @@ uv run scripts/make_movie.py ubq_20 --title "Ubiquitin in ice" --close_up --fps 
 
 The second movie shows the protein in two large panels at a higher speed, which makes the motion easier to see.
 
+Protein assemblies work in the same way. For apoferritin, `protonate.py --assembly` writes all 24 chains, `make_cell.py --keep_axes` keeps the symmetry axis along the beam, and `make_movie.py --slab 30` draws only the atoms in a 30 Å slab through the middle, such that the ring is visible. A box of 240,000 atoms needs about 13 GB of GPU memory.
+
 A run can be stopped at any time and continued by adding `--resume`. Each script prints its options with `--help`.
 
 The same steps are available in Python:

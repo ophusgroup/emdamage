@@ -158,16 +158,40 @@ class Chemistry:
         start = np.searchsorted(self.ids[order], np.arange(len(names) + 1))
         self.atoms_of = lambda m: order[start[m] : start[m + 1]]
         free = np.bincount(self.ids, self.labeled, len(names)) == 0
-        self.water_O = np.flatnonzero((sc.Z == 8) & ((self.names == "H2O") & free)[self.ids])
+        self.is_water = (sc.Z == 8) & ((self.names == "H2O") & free)[self.ids]
+        self.water_O = np.flatnonzero(self.is_water)
         self.used = set()
+
+    def within(self, p: NDArray, x: NDArray, r: float) -> tuple[NDArray, NDArray]:
+        """Atoms closer than `r` to the point `x`, as indices and vectors from `x`, A."""
+        L = self.sc.box
+        u = p[:, 0] - x[0]
+        i = np.flatnonzero(np.abs(u - L[0] * np.round(u / L[0])) < r)
+        d = self.sc.mic(p[i] - x)
+        k = (d * d).sum(1) < r * r
+        return i[k], d[k]
+
+    def nearest(
+        self, p: NDArray, x: NDArray, among: NDArray, n: int = 1, r: float = 6.0
+    ) -> NDArray:
+        """The `n` atoms of the mask `among` nearest to the point `x`, the nearest one first.
+
+        The search starts inside the radius `r` and doubles it until there are enough atoms.
+        """
+        while True:
+            i, d = self.within(p, x, r)
+            k = among[i]
+            if k.sum() >= n or r > self.sc.box.max():
+                i, d = i[k], np.linalg.norm(d[k], axis=1)
+                return i[np.argsort(d, kind="stable")[:n]]
+            r *= 2
 
     def nearest_water(self, p: NDArray, x: NDArray, skip: Sequence[int] = ()) -> int | None:
         """Oxygen of the nearest water molecule that is intact and was not used in this round."""
-        d = np.linalg.norm(self.sc.mic(p[self.water_O] - x), axis=1)
-        for k in np.argsort(d)[:40]:
-            o = int(self.water_O[k])
-            if o not in self.used and o not in skip:
-                return o
+        for n in (8, 40):
+            for o in self.nearest(p, x, self.is_water, n):
+                if int(o) not in self.used and int(o) not in skip:
+                    return int(o)
         return None
 
     def water_atoms(self, o: int) -> list[int]:
@@ -264,15 +288,18 @@ class Chemistry:
 
     def h_on(self, p: NDArray, i: int) -> list[int]:
         """H atoms bonded to atom `i` that do not belong to an ion or radical."""
-        d = np.linalg.norm(self.sc.mic(p - p[i]), axis=1)
-        taken = {j for n, at in self.labels.values() for j in at}
-        return [int(j) for j in np.flatnonzero((d < 1.25) & (self.sc.Z == 1)) if j not in taken]
+        near, _ = self.within(p, p[i], 1.25)
+        near = near[self.sc.Z[near] == 1]
+        if len(near) == 0:
+            return []
+        taken = {j for _, at in self.labels.values() for j in at}
+        return [int(j) for j in near if j not in taken]
 
     def lose_h(self, p: NDArray, x: NDArray, E: float) -> bool:
         """C-H -> C* + H at the carbon atom nearest to `x`."""
-        Z = self.sc.Z
-        c = np.flatnonzero((Z[: self.sc.n_protein] == 6) & ~self.labeled[: self.sc.n_protein])
-        for i in c[np.argsort(np.linalg.norm(self.sc.mic(p[c] - x), axis=1))[:8]]:
+        carbon = (self.sc.Z == 6) & ~self.labeled
+        carbon[self.sc.n_protein :] = False
+        for i in self.nearest(p, x, carbon, 8):
             hs = self.h_on(p, i)
             if hs:
                 h = hs[int(self.rng.integers(len(hs)))]
@@ -313,14 +340,11 @@ class Chemistry:
         """True if the heavy atom nearest to `x` belongs to the protein."""
         if not self.sc.n_protein:
             return False
-        heavy = np.flatnonzero(self.sc.Z > 1)
-        return (
-            heavy[np.linalg.norm(self.sc.mic(p[heavy] - x), axis=1).argmin()] < self.sc.n_protein
-        )
+        return bool(self.nearest(p, x, self.sc.Z > 1)[0] < self.sc.n_protein)
 
     def warm(self, p: NDArray, x: NDArray, E: float, n: int) -> None:
         """Give `E` eV of heat to the `n` atoms nearest to `x`."""
-        at = np.argsort(np.linalg.norm(self.sc.mic(p - x), axis=1))[:n]
+        at = self.nearest(p, x, np.ones(len(p), bool), n)
         at = [int(i) for i in at if i not in self.used]
         self.used |= set(at)
         self.kicks.append((at, E, "heat"))
@@ -483,7 +507,7 @@ class Chemistry:
             for h in hs[sorted(found)]:
                 if int(h) in taken:
                     continue
-                c = int(np.where(sc.Z > 1, np.linalg.norm(sc.mic(p - p[h]), axis=1), 99).argmin())
+                c = int(self.nearest(p, p[h], sc.Z > 1, r=2.0)[0])
                 if c < sc.n_protein and sc.Z[c] == 6 and not self.labeled[c]:
                     del self.labels[k]
                     p[h] = p[at[0]] + self.unit(sc.mic(p[h] - p[at[0]])) * 0.98
@@ -620,39 +644,47 @@ class Chemistry:
         """
         sc, out = self.sc, []
         self.scan(p)
-        ions = {"H3O": [], "OH": []}
-        for i in np.flatnonzero(sc.Z == 8):
-            n = self.names[self.ids[i]]
-            if n in ions and not self.labeled[i]:
-                ions[n].append(int(i))
-        if not ions["H3O"] or not ions["OH"]:
+        nm = self.names[self.ids]
+        O = (sc.Z == 8) & ~self.labeled
+        plus = [int(i) for i in np.flatnonzero(O & (nm == "H3O"))]
+        minus = {int(i) for i in np.flatnonzero(O & (nm == "OH"))}
+        if not plus or not minus:
             return out
-        wat = np.concatenate([self.water_O, ions["H3O"], ions["OH"]]).astype(int)
-        x = np.mod(p[wat], sc.box)
-        pr = cKDTree(x, boxsize=sc.box).query_pairs(3.4, output_type="ndarray")
-        near = {int(i): [] for i in wat}
-        for i, j in pr:
-            near[int(wat[i])].append(int(wat[j]))
-            near[int(wat[j])].append(int(wat[i]))
-        minus = set(ions["OH"])
-        for a in ions["H3O"]:
-            prev, front = {a: None}, [a]
-            hit = None
+        wat = np.concatenate([self.water_O, plus, list(minus)]).astype(int)
+        hyd = np.flatnonzero(sc.Z == 1)
+        pr = cKDTree(sc.wrap(p[wat]), boxsize=sc.box).query_pairs(3.4, output_type="ndarray")
+        pr = wat[np.concatenate([pr, pr[:, ::-1]])]
+        # H atoms of each molecule, and the neighbors that one of them points to
+        own = cKDTree(sc.wrap(p[wat]), boxsize=sc.box).sparse_distance_matrix(
+            cKDTree(sc.wrap(p[hyd]), boxsize=sc.box), 1.3, output_type="coo_matrix"
+        )
+        hs = np.full((len(p), 6), -1)
+        count = np.zeros(len(p), int)
+        for i, h in zip(wat[own.row].tolist(), hyd[own.col].tolist()):
+            if count[i] < hs.shape[1]:
+                hs[i, count[i]] = h
+                count[i] += 1
+        d = np.linalg.norm(sc.mic(p[hs[pr[:, 0]]] - p[pr[:, 1]][:, None]), axis=2)
+        points = np.where(hs[pr[:, 0]] >= 0, d, 99).min(1) < 2.4
+        near, along = {int(i): [] for i in wat}, {int(i): [] for i in wat}
+        for (i, j), on in zip(pr.tolist(), points.tolist()):
+            near[i].append(j)
+            if on:
+                along[i].append(j)
+        gone = set()
+        for a in plus:
+            prev, front, hit = {a: None}, [a], None
             while front and hit is None:
                 new = []
                 for i in front:
-                    hs = self.h_near(p, i)
-                    for j in near[i]:
-                        if (
-                            j not in prev
-                            and len(hs)
-                            and np.linalg.norm(sc.mic(p[hs] - p[j]), axis=1).min() < 2.4
-                        ):
-                            prev[j] = i
-                            if j in minus:
-                                hit = j
-                                break
-                            new.append(j)
+                    for j in along[i]:
+                        if j in prev or j in gone:
+                            continue
+                        prev[j] = i
+                        if j in minus:
+                            hit = j
+                            break
+                        new.append(j)
                     if hit is not None:
                         break
                 front = new
@@ -663,11 +695,18 @@ class Chemistry:
                 path.append(prev[path[-1]])
             path = path[::-1]
             for i, j in zip(path[:-1], path[1:]):
-                hs = [int(h) for h in self.h_near(p, i)]
-                h = min(hs, key=lambda q: np.linalg.norm(sc.mic(p[q] - p[j])))
+                h = min(
+                    (int(h) for h in self.h_near(p, i)),
+                    key=lambda q: np.linalg.norm(sc.mic(p[q] - p[j])),
+                )
                 self.attach(p, h, j, [int(q) for q in self.h_near(p, j) if q != h], 0.98)
             minus.discard(hit)
-            near = {i: [j for j in v if j not in (a, hit)] for i, v in near.items()}
+            gone |= {a, hit}
+            for i in path:  # their H atoms point elsewhere now
+                x = p[self.h_near(p, i)]
+                along[i] = [
+                    j for j in near[i] if np.linalg.norm(sc.mic(x - p[j]), axis=1).min() < 2.4
+                ]
             at = [hit] + [int(h) for h in self.h_near(p, hit)]
             out.append((at, p[hit].copy()))
             self.log.append((f"proton return over {len(path) - 1} hops", p[hit].copy()))
@@ -690,9 +729,9 @@ class Chemistry:
             Bond length, A.
         """
         v = self.unit(self.sc.mic(p[h] - p[c]))
-        near = self.sc.mic(p - p[c])
-        r = np.linalg.norm(near, axis=1)
-        o = np.flatnonzero((r < 5) & (np.arange(len(p)) != h) & (np.arange(len(p)) != c))
+        o, near = self.within(p, p[c], 5.0)
+        k = (o != h) & (o != c)
+        o, near = o[k], near[k]
         u = np.vstack(
             [
                 v,
@@ -701,7 +740,7 @@ class Chemistry:
                 ),
             ]
         )
-        gap = np.linalg.norm(near[o][None] - b * u[:, None], axis=2)
+        gap = np.linalg.norm(near[None] - b * u[:, None], axis=2)
         mine = np.isin(o, own)
         heavy = self.sc.Z[o] > 1
         bad = (
@@ -717,8 +756,8 @@ class Chemistry:
 
     def h_near(self, p: NDArray, i: int) -> NDArray:
         """All H atoms within 1.3 A of atom `i`."""
-        d = np.linalg.norm(self.sc.mic(p - p[i]), axis=1)
-        return np.flatnonzero((d < 1.3) & (self.sc.Z == 1))
+        near, _ = self.within(p, p[i], 1.3)
+        return near[self.sc.Z[near] == 1]
 
 
 # What each channel does. Add one with @handler("name"): f(chemistry, p, x, channel, E) changes p in
@@ -770,8 +809,9 @@ def ionization(ch: Chemistry, p: NDArray, x: NDArray, channel: str, E: float) ->
         B = min(HOLE[channel] - HOLE0, 7.0)
         keys = list(ch.carboxyl)
         if keys and ch.rng.random() < P_CARBOXYL:
-            d = [np.linalg.norm(ch.sc.mic(p[ch.carboxyl[k][1][0]] - x)) for k in keys]
-            if min(d) < 8 and ch.lose_co2(p, keys[int(np.argmin(d))], B + 1.0):
+            c = [ch.carboxyl[k][1][0] for k in keys]
+            d = np.linalg.norm(ch.sc.mic(p[c] - x), axis=1)
+            if d.min() < 8 and ch.lose_co2(p, keys[int(d.argmin())], B + 1.0):
                 return []
         ch.lose_h(p, x, 10.0 + B)
         return []
