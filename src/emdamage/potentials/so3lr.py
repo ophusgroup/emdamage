@@ -27,7 +27,8 @@ from numpy.typing import NDArray  # noqa: E402
 
 from ..units import ACC, KB, MASS, data_root  # noqa: E402
 
-NROW, NSEG, NH = 32, 4096, 48
+NROW, NSEG = 32, 16384
+NH = 48  # length of the list of free H atoms. It doubles when more of them are present
 ELEMENTS = (1, 6, 7, 8, 16)
 # name: ({Z: count}, charge, unpaired electrons). At most 16 rows in all, the limit of the engine's tables.
 FRAGMENTS = {
@@ -337,12 +338,15 @@ class Dynamics:
         scripts/fit_h_atom.py.
         """
         self.s.set_labels(labels)
-        h = [at[0] for n, at in labels if n == "H"][:NH]
+        h = [at[0] for n, at in labels if n == "H"]
+        size = NH
+        while size < len(h):
+            size *= 2
         cls = np.where(self.s.Z == 1, 1, 0)
         for _, at in labels:
             cls[np.asarray(at, int)] = 2
         self.hx = (
-            jnp.asarray(np.array(h + [-1] * (NH - len(h)), np.int32)),
+            jnp.asarray(np.array(h + [-1] * (size - len(h)), np.int32)),
             jnp.asarray(cls.astype(np.int32)),
         )
 
@@ -373,21 +377,29 @@ class Dynamics:
         c = self.s.h_corr
         if c is None:
             return 0.0, 0.0
-        L = self.s.eng.box
         idx, cls = hx
+        L = self.s.eng.box.astype(jnp.float32)
+        R = jnp.mod(R, self.s.eng.box).astype(jnp.float32)
+        co = jnp.where(cls[:, None] == 0, c["cO"], c["cH"])
 
-        def e(R):
-            d = R[None] - R[jnp.maximum(idx, 0)][:, None]
-            d = (d - L * jnp.round(d / L)).astype(jnp.float32)
-            r2 = (d * d).sum(-1)
-            on = (idx[:, None] >= 0) & (cls[None] < 2) & (r2 < c["rc"] ** 2)
-            r = jnp.sqrt(jnp.where(on, r2, 1.0))[..., None]
+        def phi(r2):  # energy of one H atom with every atom inside the cutoff
+            r = jnp.sqrt(r2)[:, None]
             b = jnp.exp(-0.5 * ((jnp.maximum(r, 0.8) - c["cen"]) / c["wid"]) ** 2)
-            co = jnp.where(cls[None, :, None] == 0, c["cO"], c["cH"])
-            return jnp.where(on, (b * co).sum(-1) * (1 - r2 / c["rc"] ** 2) ** 2, 0.0).sum()
+            return (b * co).sum(-1) * (1 - r2 / c["rc"] ** 2) ** 2
 
-        v, g = jax.value_and_grad(e)(R)
-        return v, -g.astype(jnp.float32)
+        def add(carry, i):
+            e, f = carry
+            d = R - R[jnp.maximum(i, 0)]
+            d = d - L * jnp.round(d / L)
+            r2 = (d * d).sum(-1)
+            on = (i >= 0) & (cls < 2) & (r2 < c["rc"] ** 2)
+            r2 = jnp.where(on, r2, 1.0)
+            v, dv = jax.jvp(phi, (r2,), (jnp.ones_like(r2),))
+            g = jnp.where(on, -2 * dv, 0.0)[:, None] * d
+            return (e + jnp.where(on, v, 0.0).sum(), f.at[i].add(-g.sum(0)) + g), None
+
+        zero = jnp.zeros((), jnp.float32), jnp.zeros_like(R)
+        return jax.lax.scan(add, zero, idx)[0]
 
     def _force(self, R, lab, vl, hx):
         e, f, o, vl = self._engine_force(R, lab, vl)

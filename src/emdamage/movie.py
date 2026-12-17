@@ -216,15 +216,20 @@ class Step:
     cut: int
 
 
-def _start(run, defocus, ice, charges, size=PANEL, images=True):
+def scale_bar(box: NDArray) -> int:
+    """Length of the scale bar for a box, nm: 1, 2, or 5."""
+    return min((1, 2, 5), key=lambda x: abs(10 * x - box[0] / 5))
+
+
+def _start(run, defocus, ice, charges, slab=None, size=PANEL, images=True):
     """Load the run and the ice in a worker process."""
     import torch
 
     from .imaging import Optics, WideField
 
-    global RUN, FRAMES, ROWS, SHIFT, FIELD, CHARGES, SIZE, IMAGES
+    global RUN, FRAMES, ROWS, SHIFT, FIELD, CHARGES, SIZE, IMAGES, SLAB
     torch.set_num_threads(1)
-    SIZE, IMAGES = size, images
+    SIZE, IMAGES, SLAB = size, images, slab
     f = np.load(data_root() / "runs" / f"{run}.npz", allow_pickle=True)
     RUN = {k: f[k] for k in f.files if k not in ("frames", "cold")}
     FRAMES, ROWS, CHARGES = f["frames"], json.loads(str(RUN["rows"])), charges
@@ -263,7 +268,19 @@ def _step(k):
     q[:, :3] = np.mod(q[:, :3] + SHIFT, box)
     count["e-"] = int((q[:, 3] < 0).sum())
     view = dict(width=SIZE, height=SIZE, scale=SIZE / box[0], center=box / 2)
-    cell = spheres(w, radius, color, glow=glow, **view)
+    if SLAB:  # whole molecules of water, and the part of the protein inside the slab
+        z = w[:, 2].copy()
+        water = np.flatnonzero(names[ids] == "H2O")
+        water = water[Z[water] == 1]
+        oxygen = np.full(len(names), -1)
+        oxygen[ids[Z == 8]] = np.flatnonzero(Z == 8)
+        z[water] = z[oxygen[ids[water]]]
+        near = abs(z - box[2] / 2) < SLAB / 2
+        few &= near
+        a = near
+    else:
+        a = np.ones(len(Z), bool)
+    cell = spheres(w[a], radius[a], color[a], glow=glow[a], **view)
     small = np.where(solute, radius, 0.75 * radius)[few]
     bare = spheres(w[few], small, color[few], glow=np.where(solute, 0.0, 0.35)[few], **view)
     at = np.append(FIELD.cell[:2] * FIELD.at, 0.0)
@@ -350,6 +367,9 @@ class DamageMovie(Film):
         Last dose to show, e/A^2.
     seed : int, default 0
         Seed of the counting noise.
+    slab : float, optional
+        Draw only the atoms in a slab of this thickness in the middle of the cell, A. This shows
+        the inside of a large protein. The images always use all atoms.
 
     Example
     -------
@@ -368,6 +388,7 @@ class DamageMovie(Film):
         title: str = "",
         max_dose: float | None = None,
         seed: int = 0,
+        slab: float | None = None,
     ):
         from .imaging import Optics, WideField
 
@@ -377,7 +398,7 @@ class DamageMovie(Film):
         self.k = relaxed(self.rows, max_dose)
         self.dose = np.array([self.rows[k]["dose"] for k in self.k])
         self.res, self.title, self.defocus, self.seed = res, title, defocus_A, seed
-        self.args = (run, defocus_A, ice, charges)
+        self.args, self.slab = (run, defocus_A, ice, charges, slab), slab
         ice = np.load(data_root() / "boxes" / f"{ice}.npz")
         self.field = WideField(self.box, ice, optics=Optics(defocus_A=defocus_A))
         self.width, self.height = 4 * PANEL + 5 * GAP, TOP + 2 * (LABEL + PANEL) + 14 + BOTTOM
@@ -428,8 +449,9 @@ class DamageMovie(Film):
         s, D, W, H = self.steps[i], self.dose[i], self.width, self.height
         gray = [to_gray(a, *r) for a, r in zip(self.panels[i], self.range)]
         um = f"{self.defocus / 1e4:g} µm defocus"
+        cut = f", central {self.slab / 10:g} nm" if self.slab else ""
         panels = [
-            (s.cell, "Cell along the beam", None),
+            (s.cell, "Cell along the beam" + cut, None),
             (gray[0], "Projected potential, instantaneous", None),
             (gray[2], f"Integrated noise-free, {um}", self.range[2]),
             (gray[3], "Integrated noise-free, CTF corrected", None),
@@ -438,7 +460,8 @@ class DamageMovie(Film):
             (gray[4], f"Integrated noisy, {um}", self.range[4]),
             (gray[5], "Integrated noisy, CTF corrected", None),
         ]
-        out, words, bar = np.full((H, W, 3), 255, np.uint8), [], int(10 * PANEL / self.box[0])
+        out, words, nm = np.full((H, W, 3), 255, np.uint8), [], scale_bar(self.box)
+        bar = int(10 * nm * PANEL / self.box[0])
         for j, (a, name, span) in enumerate(panels):
             x = GAP + (j % 4) * (PANEL + GAP)
             y = TOP + LABEL + (j // 4) * (PANEL + 14 + LABEL)
@@ -447,7 +470,7 @@ class DamageMovie(Film):
             out[yb - (36 if j == 0 else 10) : yb + 4, xb - bar - 7 : xb + 7] = 255
             out[yb - 6 : yb, xb - bar : xb] = INK
             if j == 0:
-                words.append((xb - bar // 2, yb - 14, "1 nm", 20, INK, "ms", True))
+                words.append((xb - bar // 2, yb - 14, f"{nm} nm", 20, INK, "ms", True))
             words.append((x, y - 12, name, 24, INK, "ls", True))
             if span:
                 s_ = f"{span[0]:.2f} to {span[1]:.2f}"
@@ -470,7 +493,10 @@ class DamageMovie(Film):
             rgb = tuple(int(230 * v) for v in c)
             words.append((x, 52, f"{s.count[key]} {name}", 24, rgb, "rs", True))
         if int(self.run["n_protein"]):
-            t = f"protein chain in {s.pieces} pieces, " if s.pieces > 1 else "protein: "
+            first = self.steps[0].pieces
+            t = "protein: " if first == 1 else f"{first} protein chains: "
+            if s.pieces > first:
+                t += f"{s.pieces} pieces, "
             words.append((W - GAP, 84, f"{t}{s.cut} atoms cut off", 22, GRAY, "rs", False))
         return text(out, words)
 
@@ -494,6 +520,8 @@ class CloseUp(Film):
         Title of the movie.
     max_dose : float, optional
         Last dose to show, e/A^2.
+    slab : float, optional
+        Draw only the atoms in a slab of this thickness in the middle of the cell, A.
 
     Example
     -------
@@ -511,13 +539,14 @@ class CloseUp(Film):
         ice: str = "ice_50_s0",
         title: str = "",
         max_dose: float | None = None,
+        slab: float | None = None,
     ):
         f = np.load(data_root() / "runs" / f"{run}.npz", allow_pickle=True)
         rows, self.box = json.loads(str(f["rows"])), f["box"]
         self.k = relaxed(rows, max_dose)
         self.dose = np.array([rows[k]["dose"] for k in self.k])
-        self.res, self.title = res, title
-        self.args = (run, 20000.0, ice, False, self.SIZE, False)
+        self.res, self.title, self.slab = res, title, slab
+        self.args = (run, 20000.0, ice, False, slab, self.SIZE, False)
         self.width, self.height = 1920, 1080
 
     def compute(self, workers: int = 8) -> None:
@@ -535,13 +564,16 @@ class CloseUp(Film):
         """Image of the movie at step `i`, (height, width, 3), uint8."""
         s, size, side, head = self.steps[i], self.SIZE, self.SIDE, self.HEAD
         out = np.full((self.height, self.width, 3), 255, np.uint8)
-        right, bar = self.width - side - size, int(10 * size / self.box[0])
+        right, nm = self.width - side - size, scale_bar(self.box)
+        bar = int(10 * nm * size / self.box[0])
+        cut = f"central {self.slab / 10:g} nm" if self.slab else "ice hidden"
+        step = np.diff(self.dose).mean() if len(self.dose) > 1 else 1.0
         words = [
-            (side, 62, f"{self.dose[i]:.0f} e/Å²", 60, RED, "ls", True),
+            (side, 62, f"{self.dose[i]:.{0 if step > 0.9 else 1}f} e/Å²", 60, RED, "ls", True),
             (side + 320, 58, self.title, 38, INK, "ls", True),
         ]
         for x, im, name in (
-            (side, s.bare, "Protein and damage products, ice hidden"),
+            (side, s.bare, f"Protein and damage products, {cut}"),
             (
                 right,
                 to_gray(self.potential[i], 0, self.top, size),
@@ -552,7 +584,7 @@ class CloseUp(Film):
             xb, yb = x + size - 24, head + size - 24
             out[yb - 44 : yb + 8, xb - bar - 10 : xb + 10] = 255
             out[yb - 8 : yb, xb - bar : xb] = INK
-            words.append((xb - bar // 2, yb - 16, "1 nm", 24, INK, "ms", True))
+            words.append((xb - bar // 2, yb - 16, f"{nm} nm", 24, INK, "ms", True))
             words.append((x, head - 14, name, 28, INK, "ls", True))
         shown = [x for x in SPECIES if x[0] in ("OH", "H2", "H2O2", "CO2")]
         for j, (key, name, c) in enumerate(reversed(shown)):

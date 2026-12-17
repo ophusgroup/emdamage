@@ -7,6 +7,10 @@ box is then relaxed, held at 300 K, and cooled to --T.
 Ice made from a network should not melt. In this case use --shell 5, such that only the protein and
 the water within 5 A of it move at 300 K, and --cool_from 130. The box size is that of --ice unless
 --L is given.
+
+A box larger than the ice is filled with pieces of it. Each piece is cut from another place and
+turned or mirrored at random, such that no pattern repeats. The water within --shell of a seam also
+moves at 300 K.
 """
 
 import argparse
@@ -15,7 +19,6 @@ import time
 import numpy as np
 from scipy.spatial import cKDTree
 
-from emdamage.potentials.so3lr import Dynamics, So3
 from emdamage.species import census
 from emdamage.units import MASS, data_root
 
@@ -24,14 +27,17 @@ ap.add_argument("--protein", nargs="*", default=["ubiquitin"])
 ap.add_argument("--L", type=float, nargs=3)
 ap.add_argument("--ice", default="ice_50_s0")
 ap.add_argument("--density", type=float, default=0.94)
+ap.add_argument("--keep_axes", action="store_true", help="do not turn the protein at random")
+ap.add_argument("--no_md", action="store_true", help="write the box without any motion")
 ap.add_argument("--hold_ps", type=float, default=8.0)
 ap.add_argument(
     "--shell",
     type=float,
-    help="A: only water this close to the protein moves during the hold at 300 K",
+    help="A: only water this close to the protein or a seam moves during the hold at 300 K",
 )
 ap.add_argument("--cool_from", type=float, default=300.0, help="K, start of the cooling")
 ap.add_argument("--quench_ps", type=float, default=10.0)
+ap.add_argument("--end_ps", type=float, default=3.0, help="time at --T after the cooling")
 ap.add_argument("--T", type=float, default=90.0)
 ap.add_argument("--model", default="so3lr-tauri-m")
 ap.add_argument("--seed", type=int, default=0)
@@ -47,10 +53,11 @@ pp, pz, meta, mass = np.zeros((0, 3)), np.zeros(0, int), [], 0.0
 for k, name in enumerate(a.protein):
     d = np.load(root / "proteins" / f"{name}.npz")
     x = d["pos"] - d["pos"].mean(0)
-    w, v = np.linalg.eigh(x.T @ x)
-    x = x @ v * np.array([1, 1, np.linalg.det(v)])
-    q, r = np.linalg.qr(rng.normal(size=(3, 3)))
-    x = x @ q
+    if not a.keep_axes:
+        w, v = np.linalg.eigh(x.T @ x)
+        x = x @ v * np.array([1, 1, np.linalg.det(v)])
+        q, r = np.linalg.qr(rng.normal(size=(3, 3)))
+        x = x @ q
     for _ in range(2000):  # one protein in the middle, more at random without overlap
         c = L / 2 if len(a.protein) == 1 else rng.random(3) * L
         y = x + c
@@ -58,33 +65,46 @@ for k, name in enumerate(a.protein):
             break
     else:
         raise SystemExit("no room for the proteins")
-    meta += [(k, str(s), int(i), str(n)) for s, i, n in zip(d["res"], d["res_id"], d["name"])]
+    c = d["chain"] if "chain" in d else np.zeros(len(x), int)
+    c = c + (1 + meta[-1][0] if meta else 0)
+    meta += [
+        (int(c), str(s), int(i), str(n)) for c, s, i, n in zip(c, d["res"], d["res_id"], d["name"])
+    ]
     mass += sum(MASS[int(z)] for z in d["Z"])
     pp, pz = np.concatenate([pp, y]), np.concatenate([pz, d["Z"]])
 vol = L.prod() - 0.73 * mass / 0.602214
 nw = int(round(vol * a.density * 0.602214 / 18.015))
 m = ice["pos"].astype(float).reshape(-1, 3, 3)
 m = m - B * np.floor(m[:, :1] / B)
-reps = np.ceil(L / B).astype(int)
-m = np.concatenate(
-    [
-        m + B * np.array([i, j, k])
-        for i in range(reps[0])
-        for j in range(reps[1])
-        for k in range(reps[2])
-    ]
-)
+reps = np.ceil(L / B - 1e-6).astype(int)
+tile, pieces = L / reps, []
+for at in np.ndindex(*reps):
+    q = m
+    if not whole:  # another place and another orientation for every piece
+        turn = np.eye(3)[rng.permutation(3)] * rng.choice([-1, 1], 3)
+        q = m @ turn.T + rng.random(3) * B
+        q = q - B * np.floor(q[:, :1] / B)
+        q = q[(q[:, 0] < tile).all(1)]
+    pieces.append(q + tile * np.array(at))
+m = np.concatenate(pieces)
 m = m[(m[:, 0] < L).all(1)]
 if len(pp):
     t = cKDTree(np.mod(pp, L), boxsize=L)
     d = t.query(np.mod(m.reshape(-1, 3), L))[0].reshape(-1, 3)
     m = m[(d[:, 0] > 2.6) & (d[:, 1:] > 1.7).all(1)]
-while not whole:  # overlaps at the seams
+if not whole:  # overlaps at the seams: take out the molecule with the most of them
     pr = cKDTree(np.mod(m[:, 0], L), boxsize=L).query_pairs(2.45, output_type="ndarray")
-    if len(pr) == 0:
-        break
-    c = np.bincount(pr.ravel(), minlength=len(m))
-    m = np.delete(m, np.argmax(c + rng.random(len(m)) * 0.5), axis=0)
+    near = {}
+    for i, j in pr.tolist():
+        near.setdefault(i, set()).add(j)
+        near.setdefault(j, set()).add(i)
+    out = []
+    while any(near.values()):
+        i = max(near, key=lambda k: len(near[k]))
+        for j in near.pop(i):
+            near[j].discard(i)
+        out.append(i)
+    m = np.delete(m, out, axis=0)
 print(
     f"{len(m)} molecules placed, {nw} wanted at {a.density} g/cm3 outside the protein", flush=True
 )
@@ -95,19 +115,50 @@ if len(m) > nw:
         order = rng.permutation(len(m))
     m = np.delete(m, order[: len(m) - nw], axis=0)
 elif len(m) < nw:  # add at the largest gaps
-    for _ in range(nw - len(m)):
+    while len(m) < nw:
         heavy = np.concatenate([np.mod(m[:, 0], L), np.mod(pp[pz > 1], L)])
         x = rng.random((20000, 3)) * L
         g = cKDTree(heavy, boxsize=L).query(x)[0]
-        u = rng.normal(size=(2, 3))
-        u /= np.linalg.norm(u, axis=1, keepdims=True)
-        u[1] -= 0.75 * (u[1] @ u[0]) * u[0]
-        u[1] /= np.linalg.norm(u[1])
-        o = x[g.argmax()]
-        m = np.concatenate([m, np.array([[o, o + 0.96 * u[0], o + 0.96 * u[1]]])])
+        got = []
+        for k in np.argsort(-g)[:2000]:
+            far = [np.linalg.norm((x[k] - y + L / 2) % L - L / 2) > 6 for y in got]
+            if all(far) and g[k] > g.max() - 0.2 and len(got) < nw - len(m):
+                got.append(x[k])
+        for o in got:
+            u = rng.normal(size=(2, 3))
+            u /= np.linalg.norm(u, axis=1, keepdims=True)
+            u[1] -= 0.75 * (u[1] @ u[0]) * u[0]
+            u[1] /= np.linalg.norm(u[1])
+            m = np.concatenate([m, np.array([[o, o + 0.96 * u[0], o + 0.96 * u[1]]])])
+    print(f"the last molecule went into a gap of {g.max():.2f} A", flush=True)
 pos = np.concatenate([pp, m.reshape(-1, 3)])
 Z = np.concatenate([pz, np.tile([8, 1, 1], len(m))]).astype(int)
 print(f"{len(Z)} atoms, {len(pz)} of them protein, box {L}", flush=True)
+
+
+def save(pos, vel):
+    """Write the box."""
+    chain, res, res_id, name = zip(*meta) if meta else ([], [], [], [])
+    np.savez(
+        root / "boxes" / f"{a.out}.npz",
+        pos=pos,
+        vel=vel,
+        Z=Z,
+        box=L,
+        n_protein=len(pz),
+        chain=chain,
+        res=res,
+        res_id=res_id,
+        name=name,
+        T=a.T,
+    )
+
+
+if a.no_md:
+    save(pos, np.zeros_like(pos))
+    raise SystemExit
+from emdamage.potentials.so3lr import Dynamics, So3  # noqa: E402
+
 s = So3(Z, pos, L, model=a.model)
 mass = np.array([MASS[int(z)] for z in Z])[:, None]
 md = Dynamics(
@@ -125,8 +176,13 @@ md.gamma, md.lim = 0.02, (0.6, 0.02, 0.08)
 s.p_loop = {}
 md.T = 300.0
 t0 = md.time
-if a.shell and len(pz):
-    d = cKDTree(np.mod(pos[: len(pz)], L), boxsize=L).query(np.mod(m[:, 0], L))[0]
+if a.shell:
+    d = np.full(len(m), np.inf)
+    if len(pz):
+        d = cKDTree(np.mod(pos[: len(pz)], L), boxsize=L).query(np.mod(m[:, 0], L))[0]
+    if not whole:
+        x = np.mod(m[:, 0], L)
+        d = np.minimum(d, np.abs(x - tile * np.round(x / tile)).min(1))
     near = np.concatenate([np.ones(len(pz), bool), np.repeat(d < a.shell, 3)])
     print(
         f"{near.sum()} atoms move during the hold, {(d < a.shell).sum()} water molecules among them",
@@ -151,8 +207,7 @@ for k in range(nq):
             flush=True,
         )
 t0 = md.time
-for k in range(3):
-    md.run(t0 + 1000 * (k + 1))
+md.run(t0 + 1000 * a.end_ps)
 P = np.asarray(md.pos)
 o = np.flatnonzero(Z == 8)[(pz == 8).sum() :]
 print(
@@ -169,17 +224,5 @@ if len(pz):
     print(
         f"protein heavy atoms: rms {np.sqrt(((A @ R - C) ** 2).sum(1).mean()):.2f} A from the crystal structure"
     )
-np.savez(
-    root / "boxes" / f"{a.out}.npz",
-    pos=P,
-    vel=np.asarray(md.vel),
-    Z=Z,
-    box=L,
-    n_protein=len(pz),
-    chain=[x[0] for x in meta],
-    res=[x[1] for x in meta],
-    res_id=[x[2] for x in meta],
-    name=[x[3] for x in meta],
-    T=a.T,
-)
+save(P, np.asarray(md.vel))
 print("done")

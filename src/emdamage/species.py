@@ -79,11 +79,11 @@ def molecules(pos: NDArray, Z: NDArray, box: NDArray) -> tuple[NDArray, list[str
     k, lab = connected_components(
         coo_matrix((np.ones(len(b)), (b[:, 0], b[:, 1])), shape=(n, n)), directed=False
     )
-    names = []
-    cnt = {z: np.bincount(lab[Z == z], minlength=k) for z in SYM}
-    for m in range(k):
-        names.append("".join(f"{SYM[z]}{cnt[z][m]}" for z in (6, 7, 16, 8, 1) if cnt[z][m]))
-    return lab, names
+    order = (6, 7, 16, 8, 1)
+    cnt = np.stack([np.bincount(lab[Z == z], minlength=k) for z in order], 1)
+    kinds, which = np.unique(cnt, axis=0, return_inverse=True)
+    names = ["".join(f"{SYM[z]}{c}" for z, c in zip(order, row) if c) for row in kinds]
+    return lab, [names[i] for i in which.ravel()]
 
 
 NICE = {

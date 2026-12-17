@@ -157,14 +157,8 @@ class Chemistry:
         order = np.argsort(self.ids, kind="stable")
         start = np.searchsorted(self.ids[order], np.arange(len(names) + 1))
         self.atoms_of = lambda m: order[start[m] : start[m + 1]]
-        self.water_O = np.array(
-            [
-                i
-                for i in np.flatnonzero(sc.Z == 8)
-                if self.names[self.ids[i]] == "H2O"
-                and not self.labeled[self.atoms_of(self.ids[i])].any()
-            ]
-        )
+        free = np.bincount(self.ids, self.labeled, len(names)) == 0
+        self.water_O = np.flatnonzero((sc.Z == 8) & ((self.names == "H2O") & free)[self.ids])
         self.used = set()
 
     def nearest_water(self, p: NDArray, x: NDArray, skip: Sequence[int] = ()) -> int | None:

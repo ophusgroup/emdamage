@@ -300,12 +300,12 @@ class Queue:
             self.units, (dose, np.atleast_2d(np.asarray(sites, float)), data), key=lambda u: u[0]
         )
 
-    def take(self, nmax: int = 64) -> list:
+    def take(self, nmax: int | None = None) -> list:
         """Remove and return the units of the next round, at most `nmax`."""
         out, rest, taken = [], [], np.zeros((0, 3))
         end = self.units[0][0] + self.ahead
         for u in self.units:
-            near = u[0] > end or len(out) >= nmax
+            near = u[0] > end or (nmax is not None and len(out) >= nmax)
             if not near and len(taken):
                 d = u[1][:, None] - taken[None]
                 d -= self.box * np.round(d / self.box)

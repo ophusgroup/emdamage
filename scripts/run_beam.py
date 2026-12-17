@@ -28,6 +28,7 @@ ap.add_argument("--T", type=float, default=90.0)
 ap.add_argument("--hot", type=float, default=1100.0)
 ap.add_argument("--cool", type=float, default=300.0)
 ap.add_argument("--ion_fs", type=float, default=300.0, help="fs until electrons return")
+ap.add_argument("--settle", type=float, default=1000.0, help="fs at --T before the first round")
 ap.add_argument("--dt_max", type=float, default=0.5, help="largest time step, fs")
 ap.add_argument("--dx_max", type=float, default=0.05, help="largest motion per step, A")
 ap.add_argument(
@@ -75,6 +76,7 @@ sim = BeamDamage(
     heat_atoms=a.natoms,
     free_radius=a.free_radius,
     check=a.check,
+    settle=a.settle,
     frame_step=a.frame_step,
     resume=a.resume,
 )
